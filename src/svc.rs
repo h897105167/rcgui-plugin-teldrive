@@ -729,7 +729,10 @@ mod tests {
         // 真实版本与新版都写回 kv，同时记下检查时间。
         assert!(ops.contains("2.0.14"), "real version not written: {ops}");
         assert!(ops.contains("9.9.9"), "latest not recorded: {ops}");
-        assert!(ops.contains("checked_unix"), "check time not recorded: {ops}");
+        assert!(
+            ops.contains("checked_unix"),
+            "check time not recorded: {ops}"
+        );
         // 公共 checks 区多一条「teldrive 版本」，有新版时是黄灯。
         let body = body_of(&out);
         let checks = body

@@ -708,7 +708,11 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             // 先问一句本机 exe 自己的版本：kv 里的号只代表「上次记下的」，换了 exe
             // 或上次升级中断后就不可信。多这一轮换来两件事：真的是最新时不再重装，
             // 盘上比上游还新时不拿旧包去覆盖。
-            need(id, state_at("ver", &kv, &plan), vec![probe_version_need(&p)])
+            need(
+                id,
+                state_at("ver", &kv, &plan),
+                vec![probe_version_need(&p)],
+            )
         }
         "ver" => {
             let cur = detected_version(&rq.provided, "ver", &kv);
@@ -956,7 +960,10 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             {
                 // taskkill 说杀了，端口却还通：多半杀错了，或者它自己又起来了。
                 // 这时候覆盖 exe 会写出半个文件，停在这里。
-                return fail(id, &f(&t("upd.stop_pid_fail"), &[&port_of(&kv).to_string()]));
+                return fail(
+                    id,
+                    &f(&t("upd.stop_pid_fail"), &[&port_of(&kv).to_string()]),
+                );
             }
             replace_need(id, &kv, &plan)
         }
@@ -2187,7 +2194,11 @@ mod tests {
         );
         // 只问了上游是什么：没有去探测一个不存在的 exe，也没有碰文件。
         assert!(!f.calls.iter().any(|c| c == "proc.run"), "{:?}", f.calls);
-        assert!(!f.calls.iter().any(|c| c == "http.download"), "{:?}", f.calls);
+        assert!(
+            !f.calls.iter().any(|c| c == "http.download"),
+            "{:?}",
+            f.calls
+        );
     }
 
     #[test]
@@ -2210,10 +2221,7 @@ mod tests {
         // 新进程的句柄和 pid 一起写回：下次 RCGUI 重启后「停止」还停得掉。
         let ops = format!("{:?}", out.get("ops"));
         assert!(ops.contains("4343"), "new pid lost: {ops}");
-        assert!(
-            !handles_in_ops(&out).is_empty(),
-            "handle lost: {ops}"
-        );
+        assert!(!handles_in_ops(&out).is_empty(), "handle lost: {ops}");
     }
 
     #[test]
@@ -2251,7 +2259,11 @@ mod tests {
             status_of(&out)
         );
         assert!(status_of(&out).contains(NEW_VER));
-        assert!(!f.calls.iter().any(|c| c == "http.download"), "{:?}", f.calls);
+        assert!(
+            !f.calls.iter().any(|c| c == "http.download"),
+            "{:?}",
+            f.calls
+        );
         assert!(!f.calls.iter().any(|c| c == "fs.copy"), "{:?}", f.calls);
     }
 }
