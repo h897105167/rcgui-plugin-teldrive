@@ -80,10 +80,14 @@ const synthetic = {
   proc: { handle: 'teldrive#1', pid: 9421 },
 };
 function run(action, opt = {}) {
+  const isLinux = !!opt.linux;
+  const baseDir = isLinux ? '/home/alice/.config/rcgui' : d;
+  const defaultRoot = isLinux ? baseDir + '/plugins/teldrive' : root;
+  const pkgName = isLinux ? 'teldrive-9.9.9-linux-amd64.tar.gz' : name;
   const mode = opt.mode ?? 'existing';
   const form = {
     ...defaults,
-    root: opt.root ?? root,
+    root: opt.root ?? defaultRoot,
     port: '' + (opt.port ?? 8080),
     pg_port: '' + (opt.pgport ?? 5432),
     db_mode: mode,
@@ -101,6 +105,7 @@ function run(action, opt = {}) {
       ? {
           _state: {
             ...structuredClone(synthetic),
+            root: form.root,
             mode,
             db_url: db,
             port: +form.port,
@@ -142,15 +147,22 @@ function run(action, opt = {}) {
       case 'kv.get':
         return { value: kv[p.key] };
       case 'env.info':
-        return { data_dir: d, arch: 'x86_64', os: 'windows', elevated: !!opt.elevated };
+        return {
+          data_dir: baseDir,
+          arch: opt.arch ?? 'x86_64',
+          os: isLinux ? 'linux' : 'windows',
+          elevated: !!opt.elevated,
+        };
       case 'fs.meta': {
         const present =
           !(opt.absent ?? []).some((x) => p.path.toLowerCase().endsWith(x.toLowerCase())) && !opt.fresh;
-        if (opt.metaError && p.path.endsWith('teldrive.exe')) return { _error: 'access denied' };
+        if (opt.metaError && (p.path.endsWith('teldrive.exe') || p.path.endsWith('/teldrive'))) {
+          return { _error: 'access denied' };
+        }
         const isDir =
           present &&
           ((!!opt.directory && p.path.endsWith(opt.directory)) ||
-            /\\(pgdata|pgsql|bin|logs)$/.test(p.path));
+            /[\\/](pgdata|pgsql|bin|logs)$/.test(p.path));
         return {
           path: p.path,
           exists: present,
@@ -175,13 +187,13 @@ function run(action, opt = {}) {
         return p.path.endsWith('config.yaml') &&
           (opt.readErr || opt.fresh || opt.absent?.includes('config.yaml'))
           ? { _error: 'simulated read error' }
-          : { text: p.path.endsWith('config.yaml') ? yaml : sum + '  ' + name + '\n' };
+          : { text: p.path.endsWith('config.yaml') ? yaml : sum + '  ' + pkgName + '\n' };
       case 'fs.sha256':
         return { sha256: exeSha, size: 9999 };
       case 'fs.pe_info':
-        return { ok: true, machine: 'amd64', bits: '64', subsystem: 'console' };
+        return { ok: true, machine: 'amd64', bits: isLinux ? 'ELF64' : '64', subsystem: isLinux ? 'elf' : 'console' };
       case 'fs.find':
-        return { found: true, path: p.dir + '\\' + p.name };
+        return { found: true, path: p.dir + (isLinux ? '/' : '\\') + p.name };
       case 'fs.write_text':
         return opt.badWrite && p.path.endsWith('config.yaml') ? { _error: 'write failed' } : { ok: true };
       case 'fs.mkdir':
@@ -215,7 +227,7 @@ function run(action, opt = {}) {
           }
           return { code: 0, stdout: out.join('\n'), stderr: '' };
         }
-        if (script.includes('taskkill')) {
+        if (script.includes('taskkill') || script.includes('kill -TERM')) {
           // 单 pid 核验停服（升级流程）：只在那个 pid 的映像路径确实是本插件的
           // exe 时才回 KILLED。
           if (opt.killSkip) return { code: 0, stdout: 'SKIP', stderr: '' };
@@ -249,9 +261,9 @@ function run(action, opt = {}) {
         // 便携库与 teldrive 分开记账：升级流程会临时起库，只有这样才能断言
         // 「库起来了 / 库停掉了 / 没有起第二个库」。句柄前缀也分开，proc.stop
         // 才能按句柄分辨关的是哪一个。
-        const isPg = p.program.endsWith('postgres.exe');
+        const isPg = p.program.endsWith('postgres.exe') || p.program.endsWith('/postgres');
         if (isPg) pg = true;
-        else if (p.program.endsWith('teldrive.exe')) server = true;
+        else if (p.program.endsWith('teldrive.exe') || p.program.endsWith('/teldrive')) server = true;
         const handle = (isPg ? 'pg#' : 'teldrive#') + (8 + starts.length);
         live.add(handle);
         return { pid: 9000 + starts.length, handle };
@@ -276,7 +288,7 @@ function run(action, opt = {}) {
       case 'http.text': {
         // 校验文件走内存（http.text）而不是下载到盘上：check_update 必须零落盘。
         if (p.url.endsWith('teldrive_checksums.txt')) {
-          return opt.sumsFail ? { _error: 'simulated timeout' } : { status: 200, body: sum + '  ' + name + '\n' };
+          return opt.sumsFail ? { _error: 'simulated timeout' } : { status: 200, body: sum + '  ' + pkgName + '\n' };
         }
         if (p.url.includes('api.github.com')) {
           return opt.apiFail
@@ -286,12 +298,18 @@ function run(action, opt = {}) {
                 body: JSON.stringify({
                   tag_name: 'v9.9.9',
                   html_url: 'https://github.com/tgdrive/teldrive/releases/tag/v9.9.9',
-                  assets: [{ name }, { name: 'teldrive_checksums.txt' }],
+                  assets: [{ name: pkgName }, { name: 'teldrive_checksums.txt' }],
                 }),
               };
         }
         // 启动后的 /health/live：只有它用得上 unready 重试。
         return { status: retries++ < (opt.unready || 0) ? 503 : 200, body: 'ok' };
+      }
+      case 'rclone.call': {
+        if (p.method === 'core/version') {
+          return { goTags: isLinux ? 'none' : 'cmount' };
+        }
+        return {};
       }
       default:
         throw Error('unexpected ' + cap);
@@ -319,7 +337,7 @@ function run(action, opt = {}) {
       calls,
       starts,
       round,
-      dl: calls.filter((c) => c.cap === 'http.download').map((c) => path.win32.basename(c.params.dest)),
+      dl: calls.filter((c) => c.cap === 'http.download').map((c) => path.posix.basename(c.params.dest.replace(/\\/g, '/'))),
       log: calls.map((c) => c.cap + '/' + c.key),
     };
   }
@@ -1116,6 +1134,69 @@ test(
       'the live database handle must be kept',
     );
     assert(r.kv._state.pgproc.pid > 0, 'the live database pid must be kept');
+  },
+);
+// ---------------- 0.5.0：Linux 全链路端到端 ----------------
+test(
+  'linux clean portable deploy uses posix scripts, tar.gz and chmod +x',
+  'deploy',
+  { linux: true, empty: true, fresh: true, mode: 'portable', follow: 'true' },
+  (r) => {
+    assert.deepEqual(r.dl.sort(), ['pg.jar', 'rclone.zip', 'teldrive.tar.gz']);
+    assert(r.calls.every((c) => c.params?.program !== 'powershell.exe'));
+    assert(r.calls.some((c) => c.cap === 'proc.run' && c.params.program === 'sh' && JSON.stringify(c.params.args).includes('tar -xzf')));
+    assert(r.calls.some((c) => c.cap === 'proc.run' && c.params.program === 'tar' && JSON.stringify(c.params.args).includes('postgres-linux-x86_64.txz')));
+    assert(r.calls.some((c) => c.cap === 'proc.run' && c.params.program === 'chmod' && c.params.args[0] === '+x'));
+    assert.equal(r.starts.length, 2);
+    assert(r.starts[0].program.endsWith('/pg/pgsql/bin/postgres'));
+    assert(r.starts[1].program.endsWith('/bin/teldrive'));
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+  },
+);
+test(
+  'linux stop with null handle verifies /proc exe via sh',
+  'stop',
+  { linux: true, mode: 'portable', open: true, pg: true, saved: { proc: null, pgproc: null } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(r.calls.every((c) => c.params?.program !== 'powershell.exe'));
+    const fb = r.calls.find((c) => c.cap === 'proc.run' && c.params.program === 'sh');
+    assert(fb, 'linux fallback must use sh');
+    assert(fb.params.args[1].includes('/proc/$TPID/exe'));
+    assert(fb.params.args[1].includes('/pg/pgsql/bin/pg_ctl'));
+    assert.equal(r.kv._state.proc, null);
+    assert.equal(r.kv._state.pgproc, null);
+    assert(r.round <= 6, 'took ' + r.round + ' rounds');
+  },
+);
+test(
+  'linux upgrade stopped portable unpacks tar.gz and chmods binary',
+  'update',
+  { linux: true, mode: 'portable', follow: 'true', saved: { proc: null, pgproc: null, version: '2.0.14' } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert(r.calls.every((c) => c.params?.program !== 'powershell.exe'));
+    assert(r.calls.some((c) => c.cap === 'http.download' && c.params.url.endsWith('-linux-amd64.tar.gz')));
+    assert(r.calls.some((c) => c.cap === 'proc.run' && c.params.program === 'chmod'));
+    assert.equal(r.kv._state.version, '9.9.9');
+    const removed = r.calls.filter((c) => c.cap === 'fs.remove').map((c) => c.params.path);
+    assert(removed.some((p) => p.endsWith('/bin/teldrive.new')));
+    assert(removed.some((p) => p.endsWith('/bin/teldrive.bak')));
+  },
+);
+test(
+  'linux mount accepts posix path without cmount tag',
+  'mount',
+  { linux: true, form: { drive: '/mnt/teldrive/' } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    const m = r.calls.find((c) => c.cap === 'rclone.call' && c.params.method === 'mount/mount');
+    assert(m, 'mount/mount must be called');
+    assert.equal(m.params.params.mountPoint, '/mnt/teldrive');
+    assert(!('volname' in m.params.params), 'linux mount should not require windows volname');
+    assert.equal(r.kv._state.mount, '/mnt/teldrive');
   },
 );
 console.log({ passed, failures });

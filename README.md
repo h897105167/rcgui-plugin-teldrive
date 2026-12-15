@@ -1,13 +1,22 @@
 # rcgui-plugin-teldrive
 
-RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldrive) 服务器，登录 Telegram、建频道与机器人、建 teldrive 远程，最后把远程挂成 Windows 盘符。装好之后还能检查并原地升级 teldrive 本身。
+RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldrive) 服务器，登录 Telegram、建频道与机器人、建 teldrive 远程，最后挂载为 Windows 盘符或 Linux 本地目录。装好之后还能检查并原地升级 teldrive 本身。
 
 ## 需要什么
 
-- Windows 10 1803 或更新（便携数据库解压要用系统自带的 `tar.exe`）。
-- RCGUI 能加载 WASI 插件（`plugins/manifest.json` 里有条目）。面板分页要宿主 0.3.0 或更新；更老的宿主会忽略分页字段，控件平铺一页，功能不变。
+- Windows 10 1803 或更新，或 Linux（amd64 / arm64；便携数据库与安装包解压需要系统 `tar` 命令）。
+- RCGUI 能加载 WASI 插件（`plugins/manifest.json` 里有条目）。面板分页要宿主 0.3.0 或更新，Linux 完整能力（含 `env.info.os` 与 ELF 架构校验）需要宿主 0.4.2 或更新。
 - 一个 Telegram 账号，能收到验证码。
 - 挂载那一步要求 RCGUI 当前连接的 rclone 带 `teldrive` 后端 —— 原版 rclone 没有，得用 tgdrive 的 fork。插件在创建远程前会先向 rclone 要一次后端列表，缺后端时不会硬建，而是把三条可选做法写在面板上。
+
+## 0.5.0
+
+**原生支持 Linux（amd64 / arm64）**，`config.json` 平台声明改为 `"platform": "any"`：
+
+- **路径与可执行文件**：根据根目录 / 宿主数据目录自动识别 POSIX (`/`) 与 Windows (`\`) 路径；Linux 下使用 `bin/teldrive`、`bin/rclone`、`pg/pgsql/bin/{postgres,initdb,pg_ctl}` 与 `scripts/{secrets,pg}.sh`，解压/替换后自动 `chmod +x`。
+- **一键部署与便携 PostgreSQL**：Linux 自动拉取 `teldrive-<ver>-linux-{amd64,arm64}.tar.gz`、`rclone-v1.76.0-linux-{amd64,arm64}.zip` 与 Zonky `embedded-postgres-binaries-linux-{amd64,arm64v8}-17.6.0.jar`，用 POSIX `sh` 脚本生成密钥与初始化数据库，并兼容系统 `docker` 与 `sleep`。
+- **安全停服与原地升级**：Linux 兜底停服与按 PID 停服通过 `sh` 核验 `/proc/<pid>/exe` 精确匹配本插件路径（绝不误杀外部进程）；升级自动拉取 `-linux-{amd64,arm64}.tar.gz` 并配合宿主 `fs.pe_info`（PE/ELF）核验架构，健康检查与端口等待改用有界 POSIX `sh` 轮询。
+- **Linux FUSE 挂载**：挂载位置同时支持 Windows 盘符（`T:`）与 Linux 绝对目录（如 `/mnt/teldrive`），Linux 下跳过仅限 Windows 的 `cmount` 标签检查。
 
 ## 0.4.3
 

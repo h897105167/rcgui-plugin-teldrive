@@ -176,8 +176,8 @@ fn release_url(tag: &str, asset: &str) -> String {
     format!("https://github.com/tgdrive/teldrive/releases/download/{tag}/{asset}")
 }
 
-/// `None` = 这个 release 没有适合当前架构的 Windows 包。
-pub(crate) fn parse_release(body: &Value, arch: &str) -> Result<Option<Rel>, String> {
+/// `None` = 这个 release 没有适合当前平台与架构的包。
+pub(crate) fn parse_release(body: &Value, arch: &str, unix: bool) -> Result<Option<Rel>, String> {
     if body.get("tag_name").is_none() {
         return Err(t("upd.not_release"));
     }
@@ -186,19 +186,29 @@ pub(crate) fn parse_release(body: &Value, arch: &str) -> Result<Option<Rel>, Str
     if ver.is_empty() {
         return Err(t("upd.not_release"));
     }
-    let suffix = format!("-windows-{arch}.zip");
+    let suffixes: Vec<String> = if unix {
+        vec![
+            format!("-linux-{arch}.tar.gz"),
+            format!("-linux-{arch}.tgz"),
+            format!("-linux-{arch}.zip"),
+        ]
+    } else {
+        vec![format!("-windows-{arch}.zip")]
+    };
     let assets = body
         .get("assets")
         .and_then(|a| a.as_array())
         .cloned()
         .unwrap_or_default();
-    let zip = assets.iter().find_map(|a| {
-        let name = s(a.get("name"));
-        if name.to_ascii_lowercase().ends_with(&suffix) {
-            Some(name)
-        } else {
-            None
-        }
+    let zip = suffixes.iter().find_map(|suffix| {
+        assets.iter().find_map(|a| {
+            let name = s(a.get("name"));
+            if name.to_ascii_lowercase().ends_with(suffix) {
+                Some(name)
+            } else {
+                None
+            }
+        })
     });
     let Some(zip) = zip else {
         return Ok(None);
@@ -438,20 +448,58 @@ pub(crate) fn pid_in_kv(kv: &Value) -> u64 {
         .unwrap_or(0)
 }
 
-fn join(dir: &str, name: &str) -> String {
-    if dir.ends_with('\\') || dir.ends_with('/') {
-        format!("{dir}{name}")
-    } else {
-        format!("{dir}\\{name}")
-    }
+fn chmod_exec_need(key: &str, path: &str) -> Value {
+    need_item(
+        "proc.run",
+        key,
+        json!({
+            "program": "chmod",
+            "args": ["+x", path],
+            "timeout_ms": 15000,
+        }),
+    )
 }
 
 /// 健康检查：一次 `proc.run` 里做有界轮询（最多 20 次，每次等 1.5 秒）。
 ///
 /// 为什么放进一个能力调用里：宿主的 need↔provided 有轮数上限，按轮重试会把升级流程顶出上限；
-/// PowerShell 循环有明确次数上限，不会无限跑。
-fn health_probe_need(port: u16) -> Value {
+/// 轮询脚本有明确次数上限，不会无限跑。
+fn health_probe_need(p: &Paths, port: u16) -> Value {
     let url = format!("http://127.0.0.1:{port}/health/ready");
+    if p.unix {
+        let script = format!(
+            "u='{url}'; i=0; while [ \"$i\" -lt 20 ]; do \
+             if command -v curl >/dev/null 2>&1; then \
+               out=$(curl -sS --max-time 4 -w '\\n%{{http_code}}' \"$u\" 2>/dev/null || printf '\\n000'); \
+               code=$(printf '%s' \"$out\" | tail -n 1); \
+               body=$(printf '%s' \"$out\" | sed '$d'); \
+             elif command -v python3 >/dev/null 2>&1; then \
+               out=$(python3 -c \"import urllib.request,urllib.error; \
+                 \ntry:\n r=urllib.request.urlopen('$u',timeout=4); print(r.read().decode('utf-8','replace')); print(r.status)\n\
+                 except urllib.error.HTTPError as e:\n print(''); print(e.code)\n\
+                 except Exception:\n print(''); print('000')\" 2>/dev/null || printf '\\n000'); \
+               code=$(printf '%s' \"$out\" | tail -n 1); \
+               body=$(printf '%s' \"$out\" | sed '$d'); \
+             else \
+               if wget -q -T 4 -O - \"$u\" >/tmp/td_health 2>/dev/null; then code=200; body=$(cat /tmp/td_health); else code=000; body=''; fi; \
+             fi; \
+             if [ \"$code\" -ge 200 ] 2>/dev/null && [ \"$code\" -lt 300 ] 2>/dev/null; then \
+               printf 'READY %s %s\\n' \"$code\" \"$body\"; exit 0; \
+             fi; \
+             printf 'WAIT %s\\n' \"$code\"; \
+             sleep 1.5; i=$((i + 1)); \
+             done; echo TIMEOUT; exit 1"
+        );
+        return need_item(
+            "proc.run",
+            "health",
+            json!({
+                "program": "sh",
+                "args": ["-c", script],
+                "timeout_ms": HEALTH_TIMEOUT_MS,
+            }),
+        );
+    }
     let script = format!(
         "$u='{url}'; for($i=0;$i -lt 20;$i++){{ try {{ $r=Invoke-WebRequest -UseBasicParsing \
          -TimeoutSec 4 -Uri $u; if($r.StatusCode -ge 200 -and $r.StatusCode -lt 300){{ Write-Output \
@@ -543,9 +591,13 @@ pub fn on_check(id: u64, rq: &Rq) -> Value {
                 return fail(id, &f(&t("upd.api_http"), &[&code.to_string()]));
             }
             let parsed: Value = serde_json::from_str(&s(resp.get("body"))).unwrap_or(Value::Null);
-            let arch = arch_of(&got(&rq.provided, "env"));
+            let env = got(&rq.provided, "env");
+            let arch = arch_of(&env);
+            let unix = p.unix
+                || s(env.get("os")).eq_ignore_ascii_case("linux")
+                || crate::paths::is_unix_path(&s(env.get("data_dir")));
             let cur = cur_version(&kv);
-            let rel = match parse_release(&parsed, &arch) {
+            let rel = match parse_release(&parsed, &arch, unix) {
                 Ok(Some(r)) => r,
                 Ok(None) => {
                     let latest = s(parsed.get("tag_name"))
@@ -707,7 +759,11 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             )
         }
         "api" => {
-            plan.arch = arch_of(&got(&rq.provided, "env"));
+            let env = got(&rq.provided, "env");
+            plan.arch = arch_of(&env);
+            let unix = p.unix
+                || s(env.get("os")).eq_ignore_ascii_case("linux")
+                || crate::paths::is_unix_path(&s(env.get("data_dir")));
             let cur = cur_version(&kv);
             plan.ver = cur.clone();
             plan.old_ver = cur.clone();
@@ -725,7 +781,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             }
             let body = s(resp.get("body"));
             let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-            let rel = match parse_release(&parsed, &plan.arch) {
+            let rel = match parse_release(&parsed, &plan.arch, unix) {
                 Ok(Some(r)) => r,
                 Ok(None) => {
                     let latest = s(parsed.get("tag_name"))
@@ -750,10 +806,10 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             plan.zip = rel.zip.clone();
             plan.zip_url = rel.zip_url.clone();
             plan.sums_url = rel.sums_url.clone();
-            plan.zip_path = join(&p.tmp, &rel.zip);
-            plan.unpack = join(&p.tmp, "unpack");
-            plan.stage = join(&p.bin, "teldrive.new.exe");
-            plan.bak = join(&p.bin, "teldrive.exe.bak");
+            plan.zip_path = p.join_path(&p.tmp, &rel.zip);
+            plan.unpack = p.join_path(&p.tmp, "unpack");
+            plan.stage = p.teldrive_stage();
+            plan.bak = p.teldrive_bak();
             plan.ver = rel.ver.clone();
             plan.sha = String::new();
             // 先问一句本机 exe 自己的版本：kv 里的号只代表「上次记下的」，换了 exe
@@ -854,19 +910,44 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 }
                 Some(_) => {}
             }
-            need(
-                id,
-                state_at("unzip", &kv, &plan),
-                vec![need_item(
+            let unpack_item = if plan.zip.to_ascii_lowercase().ends_with(".tar.gz")
+                || plan.zip.to_ascii_lowercase().ends_with(".tgz")
+            {
+                need_item(
+                    "proc.run",
+                    "unz",
+                    json!({
+                        "program": "sh",
+                        "args": [
+                            "-c",
+                            "mkdir -p \"$1\" && tar -xzf \"$2\" -C \"$1\"",
+                            "_",
+                            plan.unpack,
+                            plan.zip_path,
+                        ],
+                        "timeout_ms": 180000,
+                    }),
+                )
+            } else {
+                need_item(
                     "fs.unzip",
                     "unz",
                     json!({ "zip": plan.zip_path, "dest": plan.unpack, "max_bytes": MAX_ZIP }),
-                )],
-            )
+                )
+            };
+            need(id, state_at("unzip", &kv, &plan), vec![unpack_item])
         }
         "unzip" => {
             if let Some(e) = got_err(&rq.provided, "unz") {
                 return fail(id, &f(&t("upd.unzip_fail"), &[&e]));
+            }
+            let unz = got(&rq.provided, "unz");
+            if unz
+                .get("code")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|c| c != 0)
+            {
+                return fail(id, &f(&t("upd.unzip_fail"), &[&s(unz.get("stderr"))]));
             }
             need(
                 id,
@@ -874,7 +955,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 vec![need_item(
                     "fs.find",
                     "find",
-                    json!({ "dir": plan.unpack, "name": "teldrive.exe", "max_depth": 5 }),
+                    json!({ "dir": plan.unpack, "name": p.teldrive_bin_name(), "max_depth": 5 }),
                 )],
             )
         }
@@ -885,15 +966,15 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 return fail(id, &t("upd.no_exe"));
             }
             plan.found = found.clone();
-            need(
-                id,
-                state_at("src", &kv, &plan),
-                vec![
-                    need_item("fs.sha256", "sha", json!({ "path": found })),
-                    need_item("fs.pe_info", "pe", json!({ "path": found })),
-                    need_item("fs.copy", "cp", json!({ "from": found, "to": plan.stage })),
-                ],
-            )
+            let mut list = vec![
+                need_item("fs.sha256", "sha", json!({ "path": found })),
+                need_item("fs.pe_info", "pe", json!({ "path": found })),
+                need_item("fs.copy", "cp", json!({ "from": found, "to": plan.stage })),
+            ];
+            if p.unix {
+                list.push(chmod_exec_need("chmod_stage", &plan.stage));
+            }
+            need(id, state_at("src", &kv, &plan), list)
         }
         "src" => {
             if let Some(e) = got_err(&rq.provided, "cp") {
@@ -1088,7 +1169,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                         state_at("pg_started", &kv, &plan),
                         vec![
                             crate::svc::pg_start_need("pgstart", &p, pg_port, false),
-                            crate::svc::pg_port_wait_need(pg_port),
+                            crate::svc::pg_port_wait_need(&p, pg_port),
                         ],
                     );
                 }
@@ -1097,7 +1178,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                     state_at("started", &kv, &plan),
                     vec![
                         crate::svc::pg_start_need("pgstart", &p, pg_port, keep),
-                        crate::svc::pg_port_wait_need(pg_port),
+                        crate::svc::pg_port_wait_need(&p, pg_port),
                         start_need(&p, keep),
                     ],
                 );
@@ -1181,7 +1262,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 state_at("health", &kv, &plan),
                 vec![
                     need_item("proc.status", "alive", json!({ "handle": plan.new_handle })),
-                    health_probe_need(port_of(&kv)),
+                    health_probe_need(&p, port_of(&kv)),
                 ],
             )
         }
@@ -1335,18 +1416,18 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 // 新进程还在跑：这时候覆盖 exe 会写出半个文件，也没有东西可恢复。
                 return rb_failed(id, &kv, &plan, "upd.rolled_broken_stop");
             }
-            need(
-                id,
-                state_at("rb_copy", &kv, &plan),
-                vec![
-                    need_item(
-                        "fs.copy",
-                        "rb2",
-                        json!({ "from": plan.bak, "to": p.teldrive_exe() }),
-                    ),
-                    need_item("fs.sha256", "rb2sha", json!({ "path": p.teldrive_exe() })),
-                ],
-            )
+            let mut list = vec![
+                need_item(
+                    "fs.copy",
+                    "rb2",
+                    json!({ "from": plan.bak, "to": p.teldrive_exe() }),
+                ),
+                need_item("fs.sha256", "rb2sha", json!({ "path": p.teldrive_exe() })),
+            ];
+            if p.unix {
+                list.push(chmod_exec_need("chmod_rb", &p.teldrive_exe()));
+            }
+            need(id, state_at("rb_copy", &kv, &plan), list)
         }
         "rb_copy" => {
             // 回滚是「新进程没起来」那一路直接走到这里的：临时库的停止结果就在
@@ -1437,18 +1518,20 @@ fn finish_unknown(id: u64, kv: &Value, plan: &Plan) -> Value {
 /// 覆盖 exe 并重新算哈希核对（写文件和算哈希放同一轮）。
 fn replace_need(id: u64, kv: &Value, plan: &Plan) -> Value {
     let p = paths_of(kv);
-    need(
-        id,
-        state_at("swapped", kv, plan),
-        vec![
-            need_item(
-                "fs.copy",
-                "swap",
-                json!({ "from": plan.stage, "to": p.teldrive_exe() }),
-            ),
-            need_item("fs.sha256", "exesha", json!({ "path": p.teldrive_exe() })),
-        ],
-    )
+    let mut list = vec![need_item(
+        "fs.copy",
+        "swap",
+        json!({ "from": plan.stage, "to": p.teldrive_exe() }),
+    )];
+    if p.unix {
+        list.push(chmod_exec_need("chmod_swap", &p.teldrive_exe()));
+    }
+    list.push(need_item(
+        "fs.sha256",
+        "exesha",
+        json!({ "path": p.teldrive_exe() }),
+    ));
+    need(id, state_at("swapped", kv, plan), list)
 }
 
 fn cleanup_need(id: u64, kv: &Value, plan: &Plan) -> Value {
@@ -1547,6 +1630,9 @@ fn rollback(id: u64, kv: &Value, plan: &Plan, key: &str, new_running: bool) -> V
             ),
             need_item("fs.sha256", "rb2sha", json!({ "path": p.teldrive_exe() })),
         ];
+        if p.unix {
+            list.push(chmod_exec_need("chmod_rb", &p.teldrive_exe()));
+        }
         // 新进程没起来（或起不来）：临时库仍然要收掉，同一轮里顺序发出去。
         push_pg_stop(&mut list, plan, "rbpg");
         need(id, state_at("rb_copy", kv, &plan2), list)
@@ -2338,14 +2424,22 @@ mod tests {
         let body: Value =
             serde_json::from_str(&release_json("teldrive-9.9.9-windows-amd64.zip", "v9.9.9"))
                 .unwrap();
-        assert!(parse_release(&body, "amd64").unwrap().is_some());
-        assert!(parse_release(&body, "arm64").unwrap().is_none());
+        assert!(parse_release(&body, "amd64", false).unwrap().is_some());
+        assert!(parse_release(&body, "arm64", false).unwrap().is_none());
+
+        let linux_body: Value =
+            serde_json::from_str(&release_json("teldrive-9.9.9-linux-amd64.tar.gz", "v9.9.9"))
+                .unwrap();
+        let rel = parse_release(&linux_body, "amd64", true).unwrap().unwrap();
+        assert_eq!(rel.zip, "teldrive-9.9.9-linux-amd64.tar.gz");
+        assert!(parse_release(&linux_body, "arm64", true).unwrap().is_none());
     }
 
     #[test]
     fn a_body_without_a_tag_is_an_error() {
         let body = json!({ "message": "rate limited" });
-        assert!(parse_release(&body, "amd64").is_err());
+        assert!(parse_release(&body, "amd64", false).is_err());
+        assert!(parse_release(&body, "amd64", true).is_err());
     }
 
     #[test]

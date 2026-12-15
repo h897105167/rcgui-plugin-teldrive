@@ -117,6 +117,26 @@ mod tests {
         assert_eq!(f.data_key, "abc+/=");
         assert_eq!(f.db_url, "postgres://example.invalid/a#b");
     }
+
+    #[test]
+    fn sh_quote_escapes_single_quotes() {
+        assert_eq!(sh_quote("/tmp/a b"), "'/tmp/a b'");
+        assert_eq!(sh_quote("/tmp/a'b"), "'/tmp/a'\\''b'");
+    }
+
+    #[test]
+    fn posix_scripts_are_pure_ascii_and_emit_expected_markers() {
+        let sec = secrets_script_sh();
+        assert!(sec.starts_with("#!/bin/sh\n"));
+        assert!(sec.contains("hex=") && sec.contains("b64="));
+        let pg = pg_script_sh("/opt/teldrive/pg/pgsql/bin", "/opt/teldrive/pgdata");
+        assert!(pg.starts_with("#!/bin/sh\n"));
+        assert!(pg.contains("'/opt/teldrive/pg/pgsql/bin/initdb'"));
+        assert!(pg.contains("'/opt/teldrive/pg/pgsql/bin/pg_ctl'"));
+        assert!(pg.contains("'/opt/teldrive/pg/pgsql/bin/postgres'"));
+        assert!(pg.contains("CREATE DATABASE teldrive;"));
+        assert!(pg.contains("DONE"));
+    }
 }
 
 /// teldrive 的配置。db_url 里可能带 `?sslmode=disable`，不是 YAML 特殊字符，可裸写；
@@ -268,6 +288,73 @@ Write-Output 'DONE'
         postgres = ps_quote(&postgres),
         data = ps_quote(pgdata)
     ))
+}
+
+/// POSIX sh 版密钥生成脚本（Linux）。从 `/dev/urandom` 取两段 32 字节随机数据，
+/// 输出与 PowerShell 版相同的 `hex=`（64 位十六进制）与 `b64=`（32 字节 base64）。
+pub fn secrets_script_sh() -> String {
+    r#"#!/bin/sh
+set -eu
+hex=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n\r\t')
+b64=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | base64 | tr -d '\n\r')
+printf 'hex=%s\n' "$hex"
+printf 'b64=%s\n' "$b64"
+"#
+    .to_string()
+}
+
+/// POSIX sh 版便携 PostgreSQL 初始化与建库脚本（Linux）。
+/// 职责与 `pg_script` 一致：只做 initdb + 单用户模式建库，绝不常驻启动 postgres。
+pub fn pg_script_sh(pg_bin: &str, pgdata: &str) -> String {
+    let initdb = format!("{}/initdb", pg_bin.trim_end_matches('/'));
+    let pgctl = format!("{}/pg_ctl", pg_bin.trim_end_matches('/'));
+    let postgres = format!("{}/postgres", pg_bin.trim_end_matches('/'));
+    format!(
+        r#"#!/bin/sh
+set -eu
+INITDB={initdb}
+PGCTL={pgctl}
+POSTGRES={postgres}
+DATA={data}
+
+if [ ! -f "$DATA/PG_VERSION" ]; then
+  mkdir -p "$DATA"
+  if ! "$INITDB" -D "$DATA" -U postgres --auth=trust --encoding=UTF8 --locale=C >/dev/null; then
+    echo "ERR initdb failed, see the output above"
+    exit 1
+  fi
+fi
+
+if "$PGCTL" -D "$DATA" status >/dev/null 2>&1; then
+  echo "DONE"
+  exit 0
+fi
+
+SQL="$DATA/create-teldrive.sql"
+OUT="$DATA/create-teldrive.out"
+printf 'CREATE DATABASE teldrive;\n' > "$SQL"
+if command -v timeout >/dev/null 2>&1; then
+  timeout 60 "$POSTGRES" --single -D "$DATA" postgres < "$SQL" > "$OUT" 2>&1 || true
+else
+  "$POSTGRES" --single -D "$DATA" postgres < "$SQL" > "$OUT" 2>&1 || true
+fi
+if grep -q "ERROR" "$OUT" 2>/dev/null && ! grep -q "already exists" "$OUT" 2>/dev/null; then
+  msg=$(tr '\r\n' '  ' < "$OUT")
+  echo "ERR could not create the database: $msg"
+  exit 1
+fi
+echo "DONE"
+"#,
+        initdb = sh_quote(&initdb),
+        pgctl = sh_quote(&pgctl),
+        postgres = sh_quote(&postgres),
+        data = sh_quote(pgdata),
+    )
+}
+
+/// POSIX sh 单引号转义：内部单引号换成 `'\''`，路径含空格、`$`、反引号时仍安全。
+pub fn sh_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// PowerShell 单引号字符串：内部的单引号要写成两个。路径里常有空格，必须加引号。

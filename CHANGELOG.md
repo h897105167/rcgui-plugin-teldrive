@@ -1,5 +1,18 @@
 # 更新记录
 
+## 0.5.0
+
+完整适配 Linux（amd64 / arm64），同时保持 Windows 行为完全兼容。
+
+- `config.json` 平台字段改为 `"platform": "any"`，远程挂载输入支持 Windows 盘符（`T:`）或 Linux 绝对路径（如 `/mnt/teldrive`）。
+- `paths.rs` 根据路径前缀自动区分 POSIX (`/`) 与 Windows (`\`) 分隔符、可执行文件名（无 `.exe`）与脚本后缀（`.sh` / `.ps1`）。
+- `cfg.rs` 新增 POSIX `sh` 版 `secrets_script_sh`（`/dev/urandom` + `od` + `base64`）与 `pg_script_sh`（`initdb` + 单用户模式建库）。
+- `deploy.rs` 按平台与架构选择 Linux/Windows 下载源（`teldrive-*.tar.gz`、`rclone-*-linux-*.zip`、Zonky `embedded-postgres-binaries-linux-{amd64,arm64v8}-17.6.0.jar`），使用 `tar` 解包并自动 `chmod +x`，等待与容器命令自动适配 `sleep` / `docker`。
+- `svc.rs` 新增 Linux POSIX `sh` 版路径核验兜底停服（精确比对 `/proc/<pid>/exe` 与本插件可执行路径）、`pg_ctl stop -m fast`、单 PID 核验停服与有界端口等待脚本。
+- `update.rs` 支持解析 Linux `-linux-{amd64,arm64}.tar.gz` 资产、`tar -xzf` 解包、自动 `chmod +x`、以及基于 `curl`/`python3`/`wget` 的有界 `sh` 健康检查轮询。
+- `rc.rs` 支持 Linux 绝对路径挂载点，并在 Linux 下跳过仅适用于 Windows 的 `cmount` 构建标签检查。
+- `scripts/check-deploy.mjs` 新增 Linux 全链路 WASI 端到端测试（全新便携部署、`/proc` 核验停服、`.tar.gz` 升级与回滚、Linux FUSE 挂载）。
+
 ## 0.4.3
 
 把「维护」页的版本升级补成一套能自己判断的机制：知道自己跑的是哪个版本、什么时候该问上游、重启 RCGUI 之后还停得掉升上去的那个进程。

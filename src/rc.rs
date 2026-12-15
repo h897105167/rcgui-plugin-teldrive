@@ -7,6 +7,7 @@
 // 一个更好的说法有用。
 
 use crate::i18n::{f, t};
+use crate::paths::is_unix_path;
 use crate::proto::*;
 use serde_json::{json, Value};
 
@@ -34,9 +35,23 @@ fn name(kv: &Value) -> String {
     }
 }
 
-/// 盘符统一成 `T:` 形式。用户可能填 `t`、`T:`、`T:\`、`t:/`。
-fn norm_drive(raw: &str) -> Option<String> {
-    let mut cs = raw.trim().chars();
+/// 规范化挂载点：
+/// - Windows 接受盘符（`t`、`T:`、`T:\`、`t:/` → `T:`）；
+/// - Linux 接受绝对目录路径（`/mnt/teldrive`、`/home/u/teldrive/` → `/home/u/teldrive`），
+///   拒绝根目录 `/` 或包含控制字符的非法路径。
+fn norm_mount(raw: &str, unix: bool) -> Option<String> {
+    let trimmed = raw.trim();
+    if unix {
+        if !trimmed.starts_with('/') {
+            return None;
+        }
+        let cleaned = trimmed.trim_end_matches('/');
+        if cleaned.is_empty() || cleaned.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        return Some(cleaned.to_string());
+    }
+    let mut cs = trimmed.chars();
     let c = cs.next()?;
     if !c.is_ascii_alphabetic() {
         return None;
@@ -183,22 +198,28 @@ pub fn on_mount(id: u64, rq: &Rq) -> Value {
                 return fail(id, &t("remote.need_login"));
             }
             let raw = fstr(&rq.form, "drive");
-            let Some(drive) = norm_drive(&raw) else {
-                return fail(id, &t("mount.bad_drive"));
+            let unix = is_unix_path(&st_s(&kv, "root")) || is_unix_path(&raw);
+            let Some(drive) = norm_mount(&raw, unix) else {
+                return fail(
+                    id,
+                    &t(if unix {
+                        "mount.bad_path"
+                    } else {
+                        "mount.bad_drive"
+                    }),
+                );
             };
             let n = name(&kv);
-            // 同一盘符上重复挂载会被 WinFsp 拒绝，先在插件侧挡掉，说法更具体。
+            // 同一挂载点重复挂载会被 WinFsp / FUSE 拒绝，先在插件侧挡掉，说法更具体。
             let mounted = st_s(&kv, "mount");
             if !mounted.is_empty() {
                 return fail(id, &f(&t("mount.already"), &[&mounted]));
             }
-            // 先问一句这个 rclone 有没有挂载实现。Windows 上缺 cmount 标签时
-            // mount/mount 会报 "mount option specified is not registered"，那句话
-            // 看不出是构建问题，而且它的失败会整轮中断、传不回错误文本，所以只能
-            // 提前用 core/version 的 goTags 判，别等报错再猜。
+            // Windows 上缺 cmount 标签时 mount/mount 会报 "mount option specified is not registered"，
+            // 提前用 core/version 的 goTags 判；Linux 通过 FUSE 原生挂载，不依赖 cmount 标签。
             need(
                 id,
-                json!({ "step": "ver", "kv": kv, "drive": drive, "remote": n }),
+                json!({ "step": "ver", "kv": kv, "drive": drive, "remote": n, "unix": unix }),
                 vec![need_item(
                     "rclone.call",
                     "ver",
@@ -211,9 +232,21 @@ pub fn on_mount(id: u64, rq: &Rq) -> Value {
             let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
             let drive = state_s(&rq.state, "drive");
             let n = state_s(&rq.state, "remote");
+            let unix = rq
+                .state
+                .get("unix")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
             let tags = s(got(&rq.provided, "ver").get("goTags"));
-            if !tags.is_empty() && !tags.contains("cmount") {
+            if !unix && !tags.is_empty() && !tags.contains("cmount") {
                 return fail(id, &f(&t("mount.no_cmount"), &[&tags]));
+            }
+            let mut mount_params = json!({
+                "fs": format!("{}:", n),
+                "mountPoint": drive,
+            });
+            if !unix {
+                mount_params["volname"] = json!(format!("teldrive {}", n));
             }
             need(
                 id,
@@ -223,15 +256,7 @@ pub fn on_mount(id: u64, rq: &Rq) -> Value {
                     "mounted",
                     json!({
                         "method": "mount/mount",
-                        "params": {
-                            "fs": format!("{}:", n),
-                            "mountPoint": drive,
-                            // 挂载选项走顶层扁平键（rclone rc 文档：CLI 旗标去掉 `--`、
-                            // 连字符换下划线，`volname` 对应 mountOpt 里的 `VolName`）。
-                            // 用嵌套 mountOpt 也行，但字段名是 Go 字段名，写错只会收到
-                            // 一句看不出所以然的解析错误。
-                            "volname": format!("teldrive {}", n),
-                        },
+                        "params": mount_params,
                     }),
                 )],
             )
@@ -321,5 +346,24 @@ pub fn on_unmount(id: u64, rq: &Rq) -> Value {
         }
 
         _ => fail(id, &t("action.unknown")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::norm_mount;
+
+    #[test]
+    fn normalizes_windows_drive_and_linux_mount_path() {
+        assert_eq!(norm_mount("t", false).as_deref(), Some("T:"));
+        assert_eq!(norm_mount("T:\\", false).as_deref(), Some("T:"));
+        assert_eq!(norm_mount("/mnt/teldrive", false), None);
+
+        assert_eq!(
+            norm_mount("/mnt/teldrive/", true).as_deref(),
+            Some("/mnt/teldrive")
+        );
+        assert_eq!(norm_mount("/", true), None);
+        assert_eq!(norm_mount("T:", true), None);
     }
 }

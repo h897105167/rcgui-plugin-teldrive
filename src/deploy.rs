@@ -7,24 +7,105 @@ use crate::paths::Paths;
 use crate::proto::*;
 use serde_json::{json, Value};
 
-const TELDRIVE_URL: &str =
-    "https://github.com/tgdrive/teldrive/releases/download/2.0.19/teldrive-2.0.19-windows-amd64.zip";
-const RCLONE_URL: &str =
-    "https://github.com/tgdrive/rclone/releases/download/v1.76.0/rclone-v1.76.0-windows-amd64.zip";
-// 便携数据库用 zonky 给测试用的 PostgreSQL 构建：22 MB 的 jar 里装着一个 txz 包，
-// 解开约 97 MB。PostgreSQL 官方 Windows 安装包（EDB）是 314 MB、解开 1.2 GB，
-// 对「不想装数据库」的用户来说代价太大，所以换成这个；代价是下载源在 Maven Central，
-// 并且需要系统自带 tar.exe（Windows 10 1803 起有）来解那层 txz。
-const PG_URL: &str = "https://repo1.maven.org/maven2/io/zonky/test/postgres/embedded-postgres-binaries-windows-amd64/17.6.0/embedded-postgres-binaries-windows-amd64-17.6.0.jar";
-/// `PG_URL` 里那层 txz 的文件名；解 jar 之后就在 `pg` 目录里。
-const PG_TXZ: &str = "postgres-windows-x86_64.txz";
-
-/// 部署的 teldrive 版本。`TELDRIVE_URL` 里那串 2.0.19 必须跟着它一起改。
+/// 部署的 teldrive 版本。下载地址随它一起改。
 pub const TELDRIVE_VER: &str = "2.0.19";
+
+const RCLONE_VER: &str = "v1.76.0";
+const PG_VER: &str = "17.6.0";
 
 const MAX_TELDRIVE_ZIP: u64 = 100 * 1024 * 1024;
 const MAX_RCLONE_ZIP: u64 = 120 * 1024 * 1024;
 const MAX_PG_ZIP: u64 = 40 * 1024 * 1024;
+
+fn norm_arch(env: &Value) -> &'static str {
+    match s(env.get("arch")).to_ascii_lowercase().as_str() {
+        "aarch64" | "arm64" => "arm64",
+        _ => "amd64",
+    }
+}
+
+fn teldrive_asset(unix: bool, arch: &str) -> (&'static str, String) {
+    let arch = if arch == "arm64" { "arm64" } else { "amd64" };
+    if unix {
+        (
+            "teldrive.tar.gz",
+            format!(
+                "https://github.com/tgdrive/teldrive/releases/download/{TELDRIVE_VER}/teldrive-{TELDRIVE_VER}-linux-{arch}.tar.gz"
+            ),
+        )
+    } else {
+        (
+            "teldrive.zip",
+            format!(
+                "https://github.com/tgdrive/teldrive/releases/download/{TELDRIVE_VER}/teldrive-{TELDRIVE_VER}-windows-{arch}.zip"
+            ),
+        )
+    }
+}
+
+fn rclone_asset(unix: bool, arch: &str) -> (&'static str, String) {
+    let arch = if arch == "arm64" { "arm64" } else { "amd64" };
+    let os = if unix { "linux" } else { "windows" };
+    (
+        "rclone.zip",
+        format!(
+            "https://github.com/tgdrive/rclone/releases/download/{RCLONE_VER}/rclone-{RCLONE_VER}-{os}-{arch}.zip"
+        ),
+    )
+}
+
+// 便携数据库用 zonky 给测试用的 PostgreSQL 构建：jar 里装着一个 txz 包，
+// Windows 约 22 MB、Linux 约 15 MB。PostgreSQL 官方安装包体积大得多，对「不想装数据库」
+// 的用户代价太大，所以换成这个；需要系统自带 tar 命令来解那层 txz。
+fn pg_asset(unix: bool, arch: &str) -> (&'static str, String, &'static str) {
+    let (artifact, txz) = if unix {
+        if arch == "arm64" {
+            (
+                "embedded-postgres-binaries-linux-arm64v8",
+                "postgres-linux-arm_64.txz",
+            )
+        } else {
+            (
+                "embedded-postgres-binaries-linux-amd64",
+                "postgres-linux-x86_64.txz",
+            )
+        }
+    } else {
+        (
+            "embedded-postgres-binaries-windows-amd64",
+            "postgres-windows-x86_64.txz",
+        )
+    };
+    (
+        "pg.jar",
+        format!(
+            "https://repo1.maven.org/maven2/io/zonky/test/postgres/{artifact}/{PG_VER}/{artifact}-{PG_VER}.jar"
+        ),
+        txz,
+    )
+}
+
+fn docker_program(p: &Paths) -> &'static str {
+    if p.unix {
+        "docker"
+    } else {
+        "docker.exe"
+    }
+}
+
+fn chmod_exec_need(key: &str, paths: Vec<String>) -> Value {
+    let mut args = vec!["+x".to_string()];
+    args.extend(paths);
+    need_item(
+        "proc.run",
+        key,
+        json!({
+            "program": "chmod",
+            "args": args,
+            "timeout_ms": 15000
+        }),
+    )
+}
 
 /// 起 teldrive 本体：端口已经通了之后的一步。
 fn run_need(id: u64, st: Value, p: &Paths) -> Value {
@@ -101,9 +182,14 @@ fn probe(id: u64, rq: &Rq) -> Value {
         root = s(saved.get("root"));
     }
     let p = Paths::resolve(&s(env.get("data_dir")), &root);
-    let same = p
-        .root
-        .eq_ignore_ascii_case(&s(saved.get("root")).replace('/', "\\"));
+    let arch = norm_arch(&env);
+    let saved_root = s(saved.get("root"));
+    let same = if p.unix {
+        p.root == saved_root.trim_end_matches('/')
+    } else {
+        p.root
+            .eq_ignore_ascii_case(saved_root.replace('/', "\\").trim_end_matches('\\'))
+    };
     let port = fnum(&rq.form, "port", 8080);
     let pgport = fnum(&rq.form, "pg_port", 5432);
     let mut list = Vec::new();
@@ -111,11 +197,11 @@ fn probe(id: u64, rq: &Rq) -> Value {
         ("td", p.teldrive_exe()),
         ("rc", p.rclone_exe()),
         ("yaml", p.cfg.clone()),
-        ("td_root", format!("{}\\teldrive.exe", p.root)),
-        ("rc_root", format!("{}\\rclone.exe", p.root)),
+        ("td_root", p.root_teldrive()),
+        ("rc_root", p.root_rclone()),
         ("pg", p.pg_exe()),
-        ("initdb", format!("{}\\initdb.exe", p.pg_bin())),
-        ("data", format!("{}\\PG_VERSION", p.pgdata)),
+        ("initdb", p.initdb_exe()),
+        ("data", p.pg_version_file()),
     ] {
         list.push(need_item("fs.meta", key, json!({"path":path})));
     }
@@ -148,11 +234,11 @@ fn probe(id: u64, rq: &Rq) -> Value {
         list.push(need_item(
             "proc.run",
             "docker",
-            json!({"program":"docker.exe","args":["--version"],"timeout_ms":15000}),
+            json!({"program":docker_program(&p),"args":["--version"],"timeout_ms":15000}),
         ));
     }
     let st = json!({
-        "step":"plan", "root":p.root, "port":port, "pgport":pgport,
+        "step":"plan", "root":p.root, "arch":arch, "port":port, "pgport":pgport,
         "same":same, "kv":kv, "elevated":elevated,
         "keep_on_exit":!fbool(&rq.form,"follow_app")
     });
@@ -163,6 +249,7 @@ fn plan(id: u64, rq: &Rq) -> Value {
     let m = &rq.provided;
     let mut st = rq.state.clone();
     let p = Paths::new(&state_s(&st, "root"));
+    let arch = state_s(&st, "arch");
     let port = fnum(&st, "port", 8080);
     let pgport = fnum(&st, "pgport", 5432);
     let prev = if st["same"] == true {
@@ -301,59 +388,69 @@ fn plan(id: u64, rq: &Rq) -> Value {
         }
     }
     if pg {
-        tasks.push(need_item(
-            "fs.mkdir",
-            "mk_pg",
-            json!({"path":format!("{}\\pgsql",p.pg)}),
-        ));
+        tasks.push(need_item("fs.mkdir", "mk_pg", json!({"path":p.pg_pgsql()})));
     }
+    let (td_file, td_url) = teldrive_asset(p.unix, &arch);
+    let (rc_file, rc_url) = rclone_asset(p.unix, &arch);
+    let (pg_file, pg_url, _) = pg_asset(p.unix, &arch);
     for (missing, key, name, url, limit) in [
-        (td, "dl1", "teldrive.zip", TELDRIVE_URL, MAX_TELDRIVE_ZIP),
-        (rc, "dl2", "rclone.zip", RCLONE_URL, MAX_RCLONE_ZIP),
-        (pg, "dl3", "pg.jar", PG_URL, MAX_PG_ZIP),
+        (td, "dl1", td_file, td_url, MAX_TELDRIVE_ZIP),
+        (rc, "dl2", rc_file, rc_url, MAX_RCLONE_ZIP),
+        (pg, "dl3", pg_file, pg_url, MAX_PG_ZIP),
     ] {
         if missing {
             tasks.push(need_item(
                 "http.download",
                 key,
-                json!({"url":url,"dest":format!("{}\\{}",p.tmp,name),"max_bytes":limit}),
+                json!({"url":url,"dest":p.join_path(&p.tmp, name),"max_bytes":limit}),
             ));
         }
     }
-    for (moved, key, name, to) in [
+    let mut moved_bins = Vec::new();
+    for (moved, key, from, to) in [
         (
             !td && !file_ready(m, "td"),
             "c1",
-            "teldrive.exe",
+            p.root_teldrive(),
             p.teldrive_exe(),
         ),
         (
             !rc && !file_ready(m, "rc"),
             "c2",
-            "rclone.exe",
+            p.root_rclone(),
             p.rclone_exe(),
         ),
     ] {
         if moved {
-            tasks.push(need_item(
-                "fs.copy",
-                key,
-                json!({"from":format!("{}\\{}",p.root,name),"to":to}),
-            ));
+            tasks.push(need_item("fs.copy", key, json!({"from":from,"to":to})));
+            moved_bins.push(to);
         }
     }
+    if p.unix && !moved_bins.is_empty() {
+        tasks.push(chmod_exec_need("chmod_moved", moved_bins));
+    }
     if generate {
+        let script = if p.unix {
+            cfg::secrets_script_sh()
+        } else {
+            cfg::secrets_script()
+        };
         tasks.push(need_item(
             "fs.write_text",
             "w_secrets",
-            json!({"path":p.secrets_script(),"text":cfg::secrets_script()}),
+            json!({"path":p.secrets_script(),"text":script}),
         ));
     }
     if init {
+        let script = if p.unix {
+            cfg::pg_script_sh(&p.pg_bin(), &p.pgdata)
+        } else {
+            cfg::pg_script(&p.pg_bin(), &p.pgdata)
+        };
         tasks.push(need_item(
             "fs.write_text",
             "w_pg",
-            json!({"path":p.pg_script(),"text":cfg::pg_script(&p.pg_bin(),&p.pgdata)}),
+            json!({"path":p.pg_script(),"text":script}),
         ));
     }
     if tasks.is_empty() {
@@ -365,16 +462,36 @@ fn plan(id: u64, rq: &Rq) -> Value {
 fn unpack(id: u64, st: Value) -> Value {
     let p = Paths::new(&state_s(&st, "root"));
     let mut tasks = Vec::new();
+    if st["td"] == true {
+        let dest = p.join_path(&p.tmp, "teldrive");
+        if p.unix {
+            let archive = p.join_path(&p.tmp, "teldrive.tar.gz");
+            tasks.push(need_item(
+                "proc.run",
+                "u1",
+                json!({
+                    "program": "sh",
+                    "args": ["-c", "mkdir -p \"$1\" && tar -xzf \"$2\" -C \"$1\"", "_", dest, archive],
+                    "timeout_ms": 180000
+                }),
+            ));
+        } else {
+            tasks.push(need_item(
+                "fs.unzip",
+                "u1",
+                json!({"zip":p.join_path(&p.tmp, "teldrive.zip"),"dest":dest}),
+            ));
+        }
+    }
     for (component, key, file, to) in [
-        ("td", "u1", "teldrive.zip", format!("{}\\teldrive", p.tmp)),
-        ("rc", "u2", "rclone.zip", format!("{}\\rclone", p.tmp)),
+        ("rc", "u2", "rclone.zip", p.join_path(&p.tmp, "rclone")),
         ("pg", "u3", "pg.jar", p.pg.clone()),
     ] {
         if st[component] == true {
             tasks.push(need_item(
                 "fs.unzip",
                 key,
-                json!({"zip":format!("{}\\{}",p.tmp,file),"dest":to}),
+                json!({"zip":p.join_path(&p.tmp, file),"dest":to}),
             ));
         }
     }
@@ -386,31 +503,38 @@ fn unpack(id: u64, st: Value) -> Value {
 
 fn prepare(id: u64, st: Value) -> Value {
     let p = Paths::new(&state_s(&st, "root"));
+    let arch = state_s(&st, "arch");
     let mut tasks = vec![];
     if st["pg"] == true {
+        let (_, _, pg_txz) = pg_asset(p.unix, &arch);
         tasks.push(need_item(
             "proc.run",
             "pgx",
             json!({
-                "program":"tar.exe",
-                "args":["-xf",format!("{}\\{}",p.pg,PG_TXZ),"-C",format!("{}\\pgsql",p.pg)],
-                "timeout_ms":300000
+                "program": if p.unix { "tar" } else { "tar.exe" },
+                "args": ["-xf", p.join_path(&p.pg, pg_txz), "-C", p.pg_pgsql()],
+                "timeout_ms": 300000
             }),
         ));
     }
-    for (component, key, name) in [("td", "f1", "teldrive"), ("rc", "f2", "rclone")] {
+    for (component, key, dir_name, bin_name) in [
+        ("td", "f1", "teldrive", p.teldrive_bin_name()),
+        ("rc", "f2", "rclone", p.rclone_bin_name()),
+    ] {
         if st[component] == true {
             tasks.push(need_item(
                 "fs.find",
                 key,
                 json!({
-                    "dir":format!("{}\\{}",p.tmp,name), "name":format!("{}.exe",name), "max_depth":6
+                    "dir": p.join_path(&p.tmp, dir_name),
+                    "name": bin_name,
+                    "max_depth": 6
                 }),
             ));
         }
     }
     if st["generate"] == true {
-        tasks.push(script_need("secret", p.secrets_script()));
+        tasks.push(script_need("secret", &p, p.secrets_script()));
     }
     if tasks.is_empty() {
         return place(id, st, &Value::Null);
@@ -418,7 +542,14 @@ fn prepare(id: u64, st: Value) -> Value {
     need(id, keep(st, "step", json!("place")), tasks)
 }
 
-fn script_need(key: &str, file: String) -> Value {
+fn script_need(key: &str, p: &Paths, file: String) -> Value {
+    if p.unix {
+        return need_item(
+            "proc.run",
+            key,
+            json!({"program":"sh","args":[file],"timeout_ms":600000}),
+        );
+    }
     need_item(
         "proc.run",
         key,
@@ -438,6 +569,7 @@ fn place(id: u64, mut st: Value, provided: &Value) -> Value {
             ),
         );
     }
+    let mut copied_bins = Vec::new();
     for (component, key, copy, to) in [
         ("td", "f1", "c1", p.teldrive_exe()),
         ("rc", "f2", "c2", p.rclone_exe()),
@@ -448,7 +580,11 @@ fn place(id: u64, mut st: Value, provided: &Value) -> Value {
                 return fail(id, &format!("{} {}", t("deploy.step.find"), to));
             }
             tasks.push(need_item("fs.copy", copy, json!({"from":from,"to":to})));
+            copied_bins.push(to);
         }
+    }
+    if p.unix && !copied_bins.is_empty() {
+        tasks.push(chmod_exec_need("chmod_bins", copied_bins));
     }
     if st["generate"] == true {
         let out = s(provided["secret"].get("stdout"));
@@ -464,11 +600,11 @@ fn place(id: u64, mut st: Value, provided: &Value) -> Value {
         }
     }
     if st["init"] == true {
-        tasks.push(script_need("pg", p.pg_script()));
+        tasks.push(script_need("pg", &p, p.pg_script()));
     }
     if st["mode"] == "docker" && st["db_open"] != true && st["running"] != true {
         tasks.push(need_item("proc.run","pg",json!({
-            "program":"docker.exe",
+            "program": docker_program(&p),
             "args":["run","-d","--name","teldrive-pg","-e","POSTGRES_PASSWORD=postgres","-e",
                 "POSTGRES_DB=teldrive","-p",format!("127.0.0.1:{}:5432",fnum(&st,"pgport",5432)),"postgres:17-alpine"],
             "timeout_ms":180000
@@ -554,7 +690,21 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
         "probe" => probe(id, rq),
         "plan" => plan(id, rq),
         "dl" => unpack(id, rq.state.clone()),
-        "unzip" => prepare(id, rq.state.clone()),
+        "unzip" => {
+            if let Some(u1) = rq.provided.get("u1") {
+                if u1
+                    .get("code")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|c| c != 0)
+                {
+                    return fail(
+                        id,
+                        &format!("{} {}", t("deploy.step.unzip"), s(u1.get("stderr"))),
+                    );
+                }
+            }
+            prepare(id, rq.state.clone())
+        }
         "place" => place(id, rq.state.clone(), &rq.provided),
         "placed" => {
             if let Some(pg) = rq.provided.get("pg") {
@@ -610,11 +760,7 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
                 id,
                 st,
                 vec![
-                    need_item(
-                        "proc.run",
-                        "delay",
-                        json!({"program":"ping.exe","args":["-n","3","127.0.0.1"],"timeout_ms":4500}),
-                    ),
+                    crate::svc::delay_need("delay", &p, 2),
                     need_item(
                         "net.port_open",
                         "open",
@@ -652,6 +798,7 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
         }
 
         "health" => {
+            let p = Paths::new(&state_s(&rq.state, "root"));
             let port = fnum(&rq.state, "port", 8080);
             let tries = rq.state.get("tries").and_then(|v| v.as_u64()).unwrap_or(0);
             let health = got(&rq.provided, "health");
@@ -667,7 +814,6 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
             }
 
             if tries >= 3 {
-                let p = Paths::new(&state_s(&rq.state, "root"));
                 let msg = f(
                     &t("deploy.health_fail"),
                     &[&status.to_string(), &p.log_file],
@@ -675,18 +821,10 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
                 return fail(id, &msg);
             }
 
-            // 没有 sleep 能力，用 ping 的两次间隔凑两秒，超时由 proc.run 兜底。
+            // 没有 sleep 能力：Linux 用 sleep 2，Windows 用 ping 两次间隔凑两秒。
             let st = keep(rq.state.clone(), "tries", json!(tries + 1));
             let list = vec![
-                need_item(
-                    "proc.run",
-                    "sleep",
-                    json!({
-                        "program": "cmd.exe",
-                        "args": ["/c", "ping -n 3 127.0.0.1 >nul"],
-                        "timeout_ms": 8000
-                    }),
-                ),
+                crate::svc::delay_need("sleep", &p, 2),
                 need_item(
                     "http.text",
                     "health",
@@ -700,5 +838,34 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
         }
 
         other => fail(id, &f(&t("action.unknown"), &[other])),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_platform_download_urls() {
+        let (name, url) = teldrive_asset(true, "amd64");
+        assert_eq!(name, "teldrive.tar.gz");
+        assert!(url.ends_with(&format!("teldrive-{TELDRIVE_VER}-linux-amd64.tar.gz")));
+
+        let (name, url) = teldrive_asset(true, "arm64");
+        assert_eq!(name, "teldrive.tar.gz");
+        assert!(url.ends_with(&format!("teldrive-{TELDRIVE_VER}-linux-arm64.tar.gz")));
+
+        let (name, url) = rclone_asset(true, "amd64");
+        assert_eq!(name, "rclone.zip");
+        assert!(url.ends_with(&format!("rclone-{RCLONE_VER}-linux-amd64.zip")));
+
+        let (name, url, txz) = pg_asset(true, "amd64");
+        assert_eq!(name, "pg.jar");
+        assert!(url.contains("embedded-postgres-binaries-linux-amd64"));
+        assert_eq!(txz, "postgres-linux-x86_64.txz");
+
+        let (_, url, txz) = pg_asset(true, "arm64");
+        assert!(url.contains("embedded-postgres-binaries-linux-arm64v8"));
+        assert_eq!(txz, "postgres-linux-arm_64.txz");
     }
 }
