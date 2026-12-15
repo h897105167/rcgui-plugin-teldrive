@@ -23,8 +23,6 @@ pub(crate) const API: &str = "https://api.github.com/repos/tgdrive/teldrive/rele
 pub(crate) const SUMS_ASSET: &str = "teldrive_checksums.txt";
 /// 压缩包下载上限。
 pub(crate) const MAX_ZIP: u64 = 100 * 1024 * 1024;
-/// 校验文件本身很小，读多了没必要。
-pub(crate) const MAX_TEXT: u64 = 256 * 1024;
 /// 健康检查整段预算：进程刚起来要几十秒才监听端口，这里一次给足。
 pub(crate) const HEALTH_TIMEOUT_MS: u64 = 120_000;
 /// 自动检测的间隔：打开面板时，距离上次检查超过一天才再问一次上游。
@@ -566,40 +564,50 @@ pub fn on_check(id: u64, rq: &Rq) -> Value {
             let cur = detected_version(&rq.provided, "ver", &kv);
             let now = now_unix(&rq.now);
             let checked = now_local(&rq.now);
-            let err = got_err(&rq.provided, "sums");
-            let sum = if err.is_some() {
+            let sums = got(&rq.provided, "sums");
+            let sums_err = got_err(&rq.provided, "sums");
+            let sums_code = sums.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+            // 非 200 是「接口/网络没拿到」，不是「校验文件里没有这一行」，不能混为一谈。
+            let sum = if sums_err.is_some() || sums_code != 200 {
                 None
             } else {
-                checksum_of(&s(got(&rq.provided, "sums").get("body")), &zip)
+                checksum_of(&s(sums.get("body")), &zip)
             };
             let trusted = sum.is_some();
             let sha = sum.unwrap_or_default();
+            // 先判「有没有新版」再判「能不能装」：本机已经是最新时，校验文件即使取不到
+            // 也不该弹「没有可信校验、不自动安装」—— 那是「装不了新版」，而这里根本没有新版。
+            let newer = ver_gt(&latest, &cur);
+            let can_update = newer && trusted;
+            // 没有可装的包时不保留可信标记：升级按钮就该是灰的。
+            let stored_sha = if can_update { sha } else { String::new() };
             let op = checked_op(
                 &kv,
                 Some(cur.as_str()),
                 json!({
                     "latest": latest,
-                    "trusted": trusted,
-                    "sha256": sha,
+                    "trusted": can_update,
+                    "sha256": stored_sha,
                     "checked_at": checked,
                     "checked_unix": now,
                     "release_url": html,
                 }),
             );
-            let can_update = trusted && ver_gt(&latest, &cur);
-            let (status, lamp) = if !trusted {
-                // 修复 0.4.2 的 `{1}` 缺失：文案有两个占位符，必须两个都填。
-                let why = match err {
+            let (status, lamp, level) = if !newer {
+                (f(&t("upd.up_to_date"), &[&cur]), "ok", "info")
+            } else if !trusted {
+                // 有新版本但拿不到可信校验：把真实原因（错误 / HTTP 码 / 缺行）填进 {1}。
+                let why = match sums_err {
                     Some(e) => e,
+                    None if sums_code != 200 => {
+                        f(&t("upd.checksum_http"), &[&sums_code.to_string()])
+                    }
                     None => f(&t("upd.no_checksum_line"), &[&zip]),
                 };
-                (f(&t("upd.no_checksum"), &[&latest, &why]), "warn")
-            } else if can_update {
-                (f(&t("upd.have_new"), &[&latest, &cur]), "ok")
+                (f(&t("upd.no_checksum"), &[&latest, &why]), "warn", "warn")
             } else {
-                (f(&t("upd.up_to_date"), &[&cur]), "ok")
+                (f(&t("upd.have_new"), &[&latest, &cur]), "ok", "info")
             };
-            let toast_level = if trusted { "info" } else { "warn" };
             let mut body = json!({
                 "status": &status,
                 "lamp": lamp,
@@ -608,7 +616,7 @@ pub fn on_check(id: u64, rq: &Rq) -> Value {
                     "deployed_version": &cur,
                     "latest_version": &latest,
                 },
-                "toast": { "level": toast_level, "message": &status },
+                "toast": { "level": level, "message": &status },
             });
             if can_update {
                 body["hints"] = json!({ "hint_upd": f(&t("upd.hint.trusted"), &[&latest]) });
@@ -723,17 +731,40 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
         }
         "ver" => {
             let cur = detected_version(&rq.provided, "ver", &kv);
+            let probed = version_probed(&rq.provided, "ver");
+            let now = now_unix(&rq.now);
+            let checked = now_local(&rq.now);
             if !ver_gt(&plan.ver, &cur) {
-                return done_ops(
-                    id,
-                    vec![upd_op(&kv, &plan.ver, false, "")],
-                    with_enabled(
-                        progress_body(&cur, &plan.ver, f(&t("upd.up_to_date"), &[&cur]), "ok"),
-                        false,
-                    ),
+                // 盘上已经是这个版本（或更新）：把真实版本和检查结果一起写回去，
+                // 否则刷新面板时版本又显示成 kv 里的旧值。
+                let op = checked_op(
+                    &kv,
+                    if probed { Some(cur.as_str()) } else { None },
+                    json!({
+                        "latest": plan.ver,
+                        "trusted": false,
+                        "sha256": "",
+                        "checked_at": checked,
+                        "checked_unix": now,
+                        "release_url": "",
+                    }),
                 );
+                let text = f(&t("upd.up_to_date"), &[&cur]);
+                let body = json!({
+                    "status": &text,
+                    "lamp": "ok",
+                    "values": {
+                        "cur_version": &cur,
+                        "deployed_version": &cur,
+                        "latest_version": &plan.ver,
+                    },
+                    "toast": { "level": "info", "message": &text },
+                    "enabled": { "check_update": true, "update": false },
+                });
+                return done_ops(id, vec![op], body);
             }
-            // 不要求先点过「检查新版本」：升级自己下载校验文件，自己比对。
+            // 校验文件同轮走 http.text 在内存里读：不落盘、也不多占一轮（宿主对
+            // `request` 只给 16 轮，按 pid 停服 + 完整回滚正好用完）。
             need(
                 id,
                 state_at("dl", &kv, &plan),
@@ -746,10 +777,9 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                         json!({ "url": plan.zip_url, "dest": plan.zip_path, "max_bytes": MAX_ZIP }),
                     ),
                     need_item(
-                        "http.download",
+                        "http.text",
                         "sums",
-                        json!({ "url": plan.sums_url, "dest": join(&p.tmp, SUMS_ASSET),
-                                "max_bytes": MAX_TEXT }),
+                        json!({ "url": plan.sums_url, "timeout_ms": 15000 }),
                     ),
                 ],
             )
@@ -758,9 +788,6 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             if let Some(e) = got_err(&rq.provided, "zip") {
                 return fail(id, &f(&t("upd.dl_fail"), &[&e]));
             }
-            if let Some(e) = got_err(&rq.provided, "sums") {
-                return fail(id, &f(&t("upd.no_checksum"), &[&plan.ver, &e]));
-            }
             let got_zip = got(&rq.provided, "zip");
             let real = s(got_zip.get("sha256")).to_ascii_lowercase();
             if !is_sha256(&real) {
@@ -768,22 +795,17 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 return fail(id, &f(&t("upd.hash_empty"), &[&plan.zip]));
             }
             plan.sha = real;
-            need(
-                id,
-                state_at("verify", &kv, &plan),
-                vec![need_item(
-                    "fs.read_text",
-                    "txt",
-                    json!({ "path": join(&p.tmp, SUMS_ASSET), "max_bytes": MAX_TEXT }),
-                )],
-            )
-        }
-        "verify" => {
-            if let Some(e) = got_err(&rq.provided, "txt") {
+            // 校验文件是在同一轮里用 http.text 取回来的，这里直接核对，少一轮落盘。
+            let sums = got(&rq.provided, "sums");
+            if let Some(e) = got_err(&rq.provided, "sums") {
                 return fail(id, &f(&t("upd.no_checksum"), &[&plan.ver, &e]));
             }
-            let text = s(got(&rq.provided, "txt").get("text"));
-            match checksum_of(&text, &plan.zip) {
+            let code = sums.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+            if code != 200 {
+                let why = f(&t("upd.checksum_http"), &[&code.to_string()]);
+                return fail(id, &f(&t("upd.no_checksum"), &[&plan.ver, &why]));
+            }
+            match checksum_of(&s(sums.get("body")), &plan.zip) {
                 None => return fail(id, &f(&t("upd.no_checksum_line"), &[&plan.zip])),
                 Some(sum) if sum != plan.sha => {
                     // 下载到的东西和校验文件里写的不是同一个文件：停在这里，exe 一动没动。
@@ -1378,6 +1400,8 @@ mod tests {
         exe_exists: bool,
         /// 取校验文件（http.text）时是否失败
         sums_fail: bool,
+        /// 取校验文件时返回的 HTTP 状态码（默认 200）
+        sums_status: u64,
         /// 健康检查 `proc.run` 被调用了几次（版本探测也用 proc.run，要分开数）
         health_calls: usize,
         copy_fails: Vec<String>,
@@ -1415,6 +1439,7 @@ mod tests {
                 kill_out: "KILLED".to_string(),
                 exe_exists: true,
                 sums_fail: false,
+                sums_status: 200,
                 health_calls: 0,
                 copy_fails: vec![],
                 calls: vec![],
@@ -1439,6 +1464,8 @@ mod tests {
                     if url.ends_with(SUMS_ASSET) {
                         if self.sums_fail {
                             Fake::err("模拟超时")
+                        } else if self.sums_status != 200 {
+                            json!({ "status": self.sums_status, "body": "" })
                         } else {
                             json!({ "status": 200, "body": self.sums })
                         }
@@ -2273,5 +2300,109 @@ mod tests {
             f.calls
         );
         assert!(!f.calls.iter().any(|c| c == "fs.copy"), "{:?}", f.calls);
+    }
+
+    #[test]
+    fn an_up_to_date_check_stays_green_even_when_the_checksum_file_times_out() {
+        let mut f = Fake::new();
+        // 本机就是上游最新版；校验文件超时不该变成「没有可信校验、装不了」。
+        f.kv = json!({ "root": "C:\\data\\plugins\\teldrive", "port": 8080,
+                       "version": "9.9.9", "proc": { "handle": "teldrive#1" } });
+        f.sums_fail = true;
+        let out = drive(&mut f, "check_update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        assert_eq!(
+            body_of(&out)
+                .get("toast")
+                .and_then(|v| v.get("level"))
+                .and_then(|v| v.as_str()),
+            Some("info")
+        );
+        assert!(status_of(&out).contains("已是最新"), "{}", status_of(&out));
+        // 没有可装的包就不留可信标记，升级按钮仍是灰的。
+        assert_eq!(
+            body_of(&out)
+                .get("enabled")
+                .and_then(|v| v.get("update"))
+                .and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        let op = out
+            .get("ops")
+            .and_then(|v| v.get(0))
+            .cloned()
+            .unwrap_or(Value::Null);
+        let trusted = op
+            .get("value")
+            .and_then(|v| v.get("upd"))
+            .and_then(|v| v.get("trusted"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        assert!(!trusted, "no trusted flag without a package");
+    }
+
+    #[test]
+    fn a_check_names_the_http_status_when_the_checksum_file_is_not_200() {
+        let mut f = Fake::new();
+        f.version_out = "teldrive 2.0.0".to_string();
+        f.sums_status = 404;
+        let out = drive(&mut f, "check_update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("warn")
+        );
+        assert!(status_of(&out).contains("404"), "{}", status_of(&out));
+    }
+
+    #[test]
+    fn an_upgrade_writes_the_detected_version_back_when_already_latest() {
+        let mut f = Fake::new();
+        f.port_open = true;
+        f.version_out = format!("teldrive {NEW_VER}\n- commit: abc\n");
+        f.kv = json!({ "root": "C:\\data\\plugins\\teldrive", "port": 8080,
+                       "version": "2.0.0", "proc": { "handle": "teldrive#1" } });
+        let out = drive(&mut f, "update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        // 刷新面板后版本不该回退成 kv 里的旧值，检查时间也要记下。
+        let ops = format!("{:?}", out.get("ops"));
+        assert!(ops.contains(NEW_VER), "version not written back: {ops}");
+        assert!(ops.contains("checked_unix"), "check time lost: {ops}");
+        let values = body_of(&out).get("values").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            values.get("deployed_version").and_then(|v| v.as_str()),
+            Some(NEW_VER)
+        );
+    }
+
+    #[test]
+    fn an_upgrade_reads_the_checksum_file_in_memory() {
+        let mut f = Fake::new();
+        f.port_open = true;
+        let out = drive(&mut f, "update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        // 校验文件走 http.text：不再下载到 tmp、也不再读回磁盘。
+        assert!(f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
+        assert!(!f.calls.iter().any(|c| c == "fs.read_text"), "{:?}", f.calls);
+        assert_eq!(
+            f.calls.iter().filter(|c| *c == "http.download").count(),
+            1,
+            "only the zip is downloaded: {:?}",
+            f.calls
+        );
     }
 }

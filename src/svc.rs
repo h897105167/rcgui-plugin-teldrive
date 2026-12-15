@@ -306,7 +306,9 @@ pub fn on_state(id: u64, rq: &Rq) -> Value {
                 .unwrap_or(false);
             // 端口通但没有句柄 = 进程是别人起的（例如手动跑的命令行）。
             let running = proc_running || (open && exe);
-            if rq.state.get("auto").is_some() {
+            // exe 没了就别写检查结果：那时候「版本」已经无从谈起，硬写一个
+            // checked_unix 只会让用户 24 小时内看不到真实的部署状态。
+            if exe && rq.state.get("auto").is_some() {
                 return auto_report(id, rq, &kv, port, exe, cfg, running, pg_open);
             }
             let mut body = panel(&kv, port, exe, cfg, running, pg_open);
@@ -337,18 +339,23 @@ pub fn on_state(id: u64, rq: &Rq) -> Value {
                 .get("probed")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let sum = if got_err(&rq.provided, "sums").is_some() {
-                None
-            } else {
-                crate::update::checksum_of(&s(got(&rq.provided, "sums").get("body")), &zip)
-            };
-            let trusted = sum.is_some();
+            let sums = got(&rq.provided, "sums");
+            let sums_err = got_err(&rq.provided, "sums");
+            let sums_code = sums.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+            let version = if probed { Some(ver.as_str()) } else { None };
+            if sums_err.is_some() || sums_code != 200 {
+                // 校验文件没取到是瞬时故障：只做 1 小时退避，别写 checked_unix ——
+                // 否则一次超时就会把「有新版本」这个结论锁死 24 小时。
+                let op = crate::update::failed_op(&kv, version, now);
+                return auto_finish(id, &kv, &op, port, exe, cfg, running, pg_open);
+            }
+            let sum = crate::update::checksum_of(&s(sums.get("body")), &zip);
             let op = crate::update::checked_op(
                 &kv,
-                if probed { Some(ver.as_str()) } else { None },
+                version,
                 json!({
                     "latest": latest,
-                    "trusted": trusted,
+                    "trusted": sum.is_some(),
                     "sha256": sum.unwrap_or_default(),
                     "checked_at": checked,
                     "checked_unix": now,
@@ -492,6 +499,10 @@ mod tests {
         api_ok: bool,
         /// 官方校验文件内容
         sums: String,
+        /// 取校验文件时返回的 HTTP 状态码（默认 200）
+        sums_status: u64,
+        /// `fs.meta` 说 teldrive.exe 在不在
+        exe_exists: bool,
         keep: Vec<bool>,
         calls: Vec<String>,
     }
@@ -511,6 +522,8 @@ mod tests {
                 version_out: String::new(),
                 api_ok: true,
                 sums: format!("{}  teldrive-9.9.9-windows-amd64.zip\n", "1".repeat(64)),
+                sums_status: 200,
+                exe_exists: true,
                 keep: Vec::new(),
                 calls: Vec::new(),
             }
@@ -519,7 +532,16 @@ mod tests {
         fn answer(&mut self, cap: &str, p: &Value) -> Value {
             match cap {
                 "kv.get_all" => json!({ "_state": self.kv }),
-                "fs.meta" => json!({ "exists": true }),
+                "fs.meta" => {
+                    let path = s(p.get("path"));
+                    json!({
+                        "exists": if path.ends_with("teldrive.exe") {
+                            self.exe_exists
+                        } else {
+                            true
+                        }
+                    })
+                }
                 "net.port_open" => {
                     let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
                     json!({ "open": if port == 5433 { self.pg_running } else { self.running } })
@@ -547,7 +569,11 @@ mod tests {
                 "http.text" => {
                     let url = s(p.get("url"));
                     if url.ends_with(crate::update::SUMS_ASSET) {
-                        json!({ "status": 200, "body": self.sums })
+                        if self.sums_status != 200 {
+                            json!({ "status": self.sums_status, "body": "" })
+                        } else {
+                            json!({ "status": 200, "body": self.sums })
+                        }
                     } else if url.contains("api.github.com") {
                         if self.api_ok {
                             json!({ "status": 200, "body": json!({
@@ -807,6 +833,40 @@ mod tests {
         let out = drive_at(&mut f, "state", auto_form("false"), now_at(T));
         assert!(!f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
         assert!(out["ops"].as_array().map(|a| a.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn a_refresh_without_the_exe_does_not_write_a_check_result() {
+        let mut f = Fake::new();
+        f.exe_exists = false;
+        let out = drive_at(&mut f, "state", auto_form("true"), now_at(T));
+        // 只剩 meta 那轮问上游的那一次；没有 exe 就不该再取校验文件。
+        assert_eq!(
+            f.calls.iter().filter(|c| *c == "http.text").count(),
+            1,
+            "{:?}",
+            f.calls
+        );
+        assert!(
+            out["ops"].as_array().map(|a| a.is_empty()).unwrap_or(false),
+            "nothing may be written without an exe: {:?}",
+            out.get("ops")
+        );
+    }
+
+    #[test]
+    fn an_auto_check_that_cannot_fetch_the_checksum_backs_off_for_an_hour() {
+        let mut f = Fake::new();
+        f.version_out = "teldrive 2.0.14".to_string();
+        f.sums_status = 503;
+        let out = drive_at(&mut f, "state", auto_form("true"), now_at(T));
+        let ops = format!("{:?}", out.get("ops"));
+        // 一次 503 只是瞬时故障：记 err_unix 退避 1 小时，别写 checked_unix 锁一天。
+        assert!(ops.contains("err_unix"), "backoff not recorded: {ops}");
+        assert!(
+            !ops.contains("checked_unix"),
+            "a timeout must not lock the day: {ops}"
+        );
     }
 
     #[test]

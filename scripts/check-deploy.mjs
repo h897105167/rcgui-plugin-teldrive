@@ -674,5 +674,18 @@ test(
     assert(!r.calls.some((c) => c.cap === 'http.text'));
   },
 );
+test(
+  'pid-verified stop with a full rollback stays inside the round budget',
+  'update',
+  { follow: 'true', open: true, rollback: true, saved: { proc: { pid: 4242 } } },
+  (r) => {
+    // 宿主的 request 预算就是 16 轮：最坏路径（pid 核验停服 + 完整回滚）也不能超。
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert.equal(r.starts.length, 2, 'upgrade start + rollback start');
+    assert.equal(r.body.lamp, 'err');
+    assert(r.kv._state.proc.handle, 'rolled-back handle kept');
+    assert(r.kv._state.proc.pid > 0, 'rolled-back pid kept');
+  },
+);
 console.log({ passed, failures });
 process.exitCode = failures ? 1 : 0;
