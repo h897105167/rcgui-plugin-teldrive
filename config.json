@@ -1,7 +1,7 @@
 {
   "id": "teldrive",
   "name": { "zh": "Teldrive", "en": "Teldrive" },
-  "version": "0.4.3",
+  "version": "0.5.0",
   "entry": "main.wasm",
   "description": {
     "zh": "部署 teldrive、登录 Telegram、建频道与机器人、建远程并挂载，可原地升级 teldrive",
@@ -11,7 +11,7 @@
   "tags": { "zh": ["teldrive", "网盘", "部署"], "en": ["teldrive", "cloud", "deploy"] },
   "capabilities": ["kv", "fs", "http", "proc", "net", "rclone", "env"],
   "min_gui_version": "0.3.0",
-  "platform": "windows",
+  "platform": "any",
   "plugin_setting": {
     "version": 2,
     "on_start": "autostart",
@@ -34,7 +34,7 @@
         "key": "root",
         "label": { "zh": "数据目录", "en": "Data directory" },
         "field": "path",
-        "placeholder": { "zh": "留空 = RCGUI 数据目录\\plugins\\teldrive", "en": "Empty = <RCGUI data>\\plugins\\teldrive" },
+        "placeholder": { "zh": "留空 = RCGUI 数据目录/plugins/teldrive", "en": "Empty = <RCGUI data>/plugins/teldrive" },
         "dialog_title": { "zh": "选择 teldrive 数据目录", "en": "Choose the teldrive data directory" },
         "page": "deployment"
       },
@@ -302,10 +302,10 @@
       {
         "kind": "field",
         "key": "drive",
-        "label": { "zh": "盘符", "en": "Drive letter" },
+        "label": { "zh": "挂载位置（盘符或路径）", "en": "Mount point (drive or path)" },
         "field": "text",
         "default": "T:",
-        "placeholder": { "zh": "T:", "en": "T:" },
+        "placeholder": { "zh": "Windows: T: / Linux: /mnt/teldrive", "en": "Windows: T: / Linux: /mnt/teldrive" },
         "page": "remote"
       },
       {
@@ -378,7 +378,7 @@
         "default": "true",
         "page": "maintenance"
       },
-      { "kind": "hint", "key": "hint_upd", "label": { "zh": "升级说明", "en": "About upgrades" }, "text": { "zh": "只从官方 GitHub release 下载与校验，只替换本插件安装的 teldrive.exe；数据库、config.yaml、session 与机器人 token 都不动。上游没有提供可信校验值时不自动安装。同一个目录里由你自己启动的 teldrive 不会被结束", "en": "Downloads and verifies from the official GitHub release only, and replaces just the teldrive.exe this plugin installed. The database, config.yaml, session and bot tokens stay untouched. Nothing is installed when upstream ships no trusted checksum. A teldrive you started yourself in the same folder is never killed" }, "page": "maintenance" },
+      { "kind": "hint", "key": "hint_upd", "label": { "zh": "升级说明", "en": "About upgrades" }, "text": { "zh": "只从官方 GitHub release 下载与校验，只替换本插件安装的 teldrive 可执行文件；数据库、config.yaml、session 与机器人 token 都不动。上游没有提供可信校验值时不自动安装。同一个目录里由你自己启动的 teldrive 不会被结束", "en": "Downloads and verifies from the official GitHub release only, and replaces just the teldrive binary this plugin installed. The database, config.yaml, session and bot tokens stay untouched. Nothing is installed when upstream ships no trusted checksum. A teldrive you started yourself in the same folder is never killed" }, "page": "maintenance" },
       {
         "kind": "action",
         "key": "check_update",

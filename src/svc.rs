@@ -86,7 +86,35 @@ pub(crate) fn stopped_of(provided: &Value, key: &str) -> bool {
     got(provided, key).get("stopped").and_then(|v| v.as_bool()) == Some(true)
 }
 
-/// 兜底停服脚本里「按 pid + 路径核验停 teldrive」的那一段。
+/// 短暂等待（没有 sleep 能力时的跨平台实现）：
+/// Linux 用 `sleep <secs>`，Windows 用 `ping.exe -n <secs+1> 127.0.0.1`。
+pub(crate) fn delay_need(key: &str, p: &Paths, secs: u64) -> Value {
+    let secs = secs.max(1);
+    let timeout_ms = (secs + 3) * 1000;
+    if p.unix {
+        need_item(
+            "proc.run",
+            key,
+            json!({
+                "program": "sleep",
+                "args": [secs.to_string()],
+                "timeout_ms": timeout_ms,
+            }),
+        )
+    } else {
+        need_item(
+            "proc.run",
+            key,
+            json!({
+                "program": "ping.exe",
+                "args": ["-n", (secs + 1).to_string(), "127.0.0.1"],
+                "timeout_ms": timeout_ms,
+            }),
+        )
+    }
+}
+
+/// 兜底停服脚本里「按 pid + 路径核验停 teldrive」的那一段（Windows PowerShell）。
 ///
 /// 用 `@@..@@` 占位而不是 `format!`：脚本里全是 PowerShell 的 `{}` 与 `$`，
 /// 走 `format!` 就得把每个大括号都写成两个，改一行脚本要数一遍括号。
@@ -176,8 +204,107 @@ fn stop_all_script(kv: &Value, p: &Paths, stop_td: bool, stop_pg: bool) -> Strin
     out
 }
 
-/// 兜底停服：一条 PowerShell 里按路径核验停掉本插件的 teldrive（必要时连便携库）。
+/// 兜底停服脚本（Linux POSIX sh）：只认 `/proc/<pid>/exe` 指向本插件 `bin/teldrive` 的进程。
+const STOP_TD_SH: &str = r#"TD=$(readlink -f @@TD@@ 2>/dev/null || printf '%s' @@TD@@)
+TPID=@@TPID@@
+HIT=""
+add_hit() {
+  case " $HIT " in *" $1 "*) ;; *) HIT="$HIT $1" ;; esac
+}
+if [ "$TPID" -gt 0 ] 2>/dev/null; then
+  EXE=$(readlink -f "/proc/$TPID/exe" 2>/dev/null || true)
+  if [ "$EXE" = "$TD" ]; then add_hit "$TPID"; fi
+fi
+for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  EXE=$(readlink -f "$d/exe" 2>/dev/null || true)
+  if [ "$EXE" = "$TD" ]; then
+    CMD=$(tr '\0' ' ' < "$d/cmdline" 2>/dev/null || true)
+    case "$CMD" in
+      ""|*config.yaml*) add_hit "$pid" ;;
+    esac
+  fi
+done
+if [ -n "$HIT" ]; then
+  for pid in $HIT; do kill -TERM "$pid" 2>/dev/null || true; done
+  sleep 1
+  for pid in $HIT; do kill -KILL "$pid" 2>/dev/null || true; done
+  echo "TD=KILLED $(echo $HIT | tr ' ' ',')"
+else
+  echo "TD=SKIP"
+fi
+"#;
+
+/// 兜底停服脚本（Linux POSIX sh）：先 `pg_ctl stop -m fast`，再核验 `/proc/<pid>/exe` == 本插件 `postgres`。
+const STOP_PG_SH: &str = r#"PG=$(readlink -f @@PG@@ 2>/dev/null || printf '%s' @@PG@@)
+DATA=@@DATA@@
+CTL=@@CTL@@
+GPID=@@GPID@@
+HIT=""
+add_hit() {
+  case " $HIT " in *" $1 "*) ;; *) HIT="$HIT $1" ;; esac
+}
+if [ -x "$CTL" ] && [ -f "$DATA/PG_VERSION" ]; then
+  "$CTL" -D "$DATA" stop -m fast -t 8 >/dev/null 2>&1 || true
+fi
+if [ "$GPID" -gt 0 ] 2>/dev/null; then
+  EXE=$(readlink -f "/proc/$GPID/exe" 2>/dev/null || true)
+  if [ "$EXE" = "$PG" ]; then add_hit "$GPID"; fi
+fi
+for d in /proc/[0-9]*; do
+  pid=${d#/proc/}
+  EXE=$(readlink -f "$d/exe" 2>/dev/null || true)
+  if [ "$EXE" = "$PG" ]; then add_hit "$pid"; fi
+done
+if [ -n "$HIT" ]; then
+  for pid in $HIT; do kill -TERM "$pid" 2>/dev/null || true; done
+  sleep 1
+  for pid in $HIT; do kill -KILL "$pid" 2>/dev/null || true; done
+  echo "PG=KILLED $(echo $HIT | tr ' ' ',')"
+else
+  echo "PG=SKIP"
+fi
+"#;
+
+fn stop_all_script_sh(kv: &Value, p: &Paths, stop_td: bool, stop_pg: bool) -> String {
+    let mut out = String::new();
+    if stop_td {
+        let exe = crate::cfg::sh_quote(&p.teldrive_exe());
+        let pid = pid_of(kv, "proc").to_string();
+        let part = STOP_TD_SH
+            .replace("@@TD@@", &exe)
+            .replace("@@TPID@@", &pid);
+        out.push_str(&part);
+    }
+    if stop_pg {
+        let exe = crate::cfg::sh_quote(&p.pg_exe());
+        let data = crate::cfg::sh_quote(&p.pgdata);
+        let ctl = crate::cfg::sh_quote(&p.pg_ctl_exe());
+        let pid = pid_of(kv, "pgproc").to_string();
+        let part = STOP_PG_SH
+            .replace("@@PG@@", &exe)
+            .replace("@@DATA@@", &data)
+            .replace("@@CTL@@", &ctl)
+            .replace("@@GPID@@", &pid);
+        out.push_str(&part);
+    }
+    out
+}
+
+/// 兜底停服：按路径核验停掉本插件的 teldrive（必要时连便携库）。
 fn stop_all_fallback_need(kv: &Value, p: &Paths, stop_td: bool, stop_pg: bool) -> Value {
+    if p.unix {
+        return need_item(
+            "proc.run",
+            "fallback",
+            json!({
+                "program": "sh",
+                "args": ["-c", stop_all_script_sh(kv, p, stop_td, stop_pg)],
+                "timeout_ms": 20000,
+                "log": p.log_file,
+            }),
+        );
+    }
     need_item(
         "proc.run",
         "fallback",
@@ -544,8 +671,12 @@ fn auto_report(
     } else {
         Value::Null
     };
-    let arch = crate::update::arch_of(&got(&rq.provided, "env"));
-    let parsed_rel = crate::update::parse_release(&parsed, &arch);
+    let env = got(&rq.provided, "env");
+    let arch = crate::update::arch_of(&env);
+    let unix = ctx(kv).0.unix
+        || s(env.get("os")).eq_ignore_ascii_case("linux")
+        || crate::paths::is_unix_path(&s(env.get("data_dir")));
+    let parsed_rel = crate::update::parse_release(&parsed, &arch, unix);
     let Ok(Some(rel)) = parsed_rel else {
         // 离线、超时、上游不是 release、没有本机架构的包：静默记退避，不惊动用户。
         let op = crate::update::failed_op(kv, if probed { Some(ver.as_str()) } else { None }, now);
@@ -1405,6 +1536,32 @@ mod tests {
         assert!(f.rounds <= 6, "停止最多 6 轮，实际 {}", f.rounds);
         assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("err"));
     }
+
+    #[test]
+    fn linux_stop_fallback_verifies_proc_exe_via_sh() {
+        let p = Paths::new("/home/alice/.config/rcgui/plugins/teldrive");
+        let kv = json!({
+            "_state": {
+                "root": p.root,
+                "proc": { "pid": 4321 },
+                "pgproc": { "pid": 4322 },
+            }
+        });
+        let item = stop_all_fallback_need(&kv, &p, true, true);
+        let params = item.get("params").unwrap();
+        assert_eq!(s(params.get("program")), "sh");
+        let script = s(params.get("args").and_then(|a| a.get(1)));
+        assert!(script.contains("/proc/$TPID/exe"), "{script}");
+        assert!(script.contains("/bin/teldrive'"), "{script}");
+        assert!(script.contains("/pg/pgsql/bin/postgres'"), "{script}");
+        assert!(script.contains("/pg/pgsql/bin/pg_ctl'"), "{script}");
+
+        let kill = kill_need("stop_pid", 4321, &p.teldrive_exe(), &p.log_file);
+        assert_eq!(s(kill["params"].get("program")), "sh");
+        let kscript = s(kill["params"]["args"].get(1));
+        assert!(kscript.contains("/proc/4321/exe"), "{kscript}");
+        assert!(kscript.contains("KILLED") && kscript.contains("SKIP"));
+    }
 }
 
 pub fn on_start(id: u64, rq: &Rq) -> Value {
@@ -1566,11 +1723,7 @@ fn start_impl(id: u64, rq: &Rq, auto: bool) -> Value {
                 id,
                 st,
                 vec![
-                    need_item(
-                        "proc.run",
-                        "delay",
-                        json!({"program":"ping.exe","args":["-n","3","127.0.0.1"],"timeout_ms":4500}),
-                    ),
+                    delay_need("delay", &p, 2),
                     need_item(
                         "net.port_open",
                         "pgopen",
@@ -1704,6 +1857,27 @@ fn start_impl(id: u64, rq: &Rq, auto: bool) -> Value {
 ///
 /// 升级流程（`update.rs`）复用同一条核验：端口有人监听、句柄却没有时，只信这个。
 pub(crate) fn kill_need(key: &str, pid: u64, exe: &str, log: &str) -> Value {
+    if crate::paths::is_unix_path(exe) {
+        let exe = crate::cfg::sh_quote(exe);
+        let script = format!(
+            "WANT=$(readlink -f {exe} 2>/dev/null || printf '%s' {exe}); \
+             GOT=$(readlink -f \"/proc/{pid}/exe\" 2>/dev/null || true); \
+             if [ -n \"$GOT\" ] && [ \"$GOT\" = \"$WANT\" ]; then \
+               kill -TERM {pid} 2>/dev/null || true; sleep 1; \
+               kill -KILL {pid} 2>/dev/null || true; echo KILLED; \
+             else echo SKIP; fi"
+        );
+        return need_item(
+            "proc.run",
+            key,
+            json!({
+                "program": "sh",
+                "args": ["-c", script],
+                "timeout_ms": 20000,
+                "log": log,
+            }),
+        );
+    }
     // 路径可能带空格、`$`、单引号（用户可以把数据目录放在任意位置），
     // 直接塞进单引号字符串里会被 PowerShell 解释成别的东西，必须先转义。
     let exe = crate::cfg::ps_quote(exe);
@@ -1771,9 +1945,36 @@ for ($i = 0; $i -lt 15; $i++) {
 if ($ok -eq '1') { 'PG_READY'; exit 0 } else { 'PG_TIMEOUT'; exit 1 }
 "#;
 
+const PG_WAIT_SH: &str = r#"ok=0
+i=0
+while [ "$i" -lt 15 ]; do
+  if (command -v nc >/dev/null 2>&1 && nc -z -w 1 127.0.0.1 @@PORT@@ >/dev/null 2>&1) \
+    || (command -v bash >/dev/null 2>&1 && bash -c 'exec 3<>/dev/tcp/127.0.0.1/@@PORT@@' >/dev/null 2>&1) \
+    || (command -v python3 >/dev/null 2>&1 && python3 -c "import socket; s=socket.create_connection(('127.0.0.1', @@PORT@@), 0.5); s.close()" >/dev/null 2>&1); then
+    ok=1
+    break
+  fi
+  sleep 0.5
+  i=$((i + 1))
+done
+if [ "$ok" = "1" ]; then echo PG_READY; exit 0; else echo PG_TIMEOUT; exit 1; fi
+"#;
+
 /// 等便携库端口就绪。`net.port_open` 只探一次，postgres 从起进程到能接连接
 /// 要几百毫秒到几秒，按轮去探会把升级流程顶出宿主预算，所以放进一次有界轮询。
-pub(crate) fn pg_port_wait_need(pg_port: u16) -> Value {
+pub(crate) fn pg_port_wait_need(p: &Paths, pg_port: u16) -> Value {
+    if p.unix {
+        let script = PG_WAIT_SH.replace("@@PORT@@", &pg_port.to_string());
+        return need_item(
+            "proc.run",
+            "pgwait",
+            json!({
+                "program": "sh",
+                "args": ["-c", script],
+                "timeout_ms": 30000,
+            }),
+        );
+    }
     let script = PG_WAIT_SCRIPT.replace("@@PORT@@", &pg_port.to_string());
     need_item(
         "proc.run",
@@ -1936,14 +2137,11 @@ pub fn on_stop(id: u64, rq: &Rq) -> Value {
                     }),
                 );
             }
-            // 刚 taskkill 完，Windows 释放监听端口有几十毫秒的滞后：只重试一次。
+            // 刚停进程完，释放监听端口有几十毫秒的滞后：只重试一次。
             if tries == 0 {
+                let (p, _) = ctx(&kv);
                 let mut list = vec![
-                    need_item(
-                        "proc.run",
-                        "delay",
-                        json!({"program":"ping.exe","args":["-n","2","127.0.0.1"],"timeout_ms":3000}),
-                    ),
+                    delay_need("delay", &p, 1),
                     need_item(
                         "net.port_open",
                         "topen",
