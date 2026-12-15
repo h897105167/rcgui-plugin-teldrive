@@ -1251,7 +1251,7 @@ mod tests {
 
     #[test]
     fn the_stop_state_machine_stays_inside_six_rounds() {
-        // 最坏路径：旧句柄 + 回退 + 一次端口重试，总共 4 轮，远低于 16 轮预算。
+        // 最坏路径：旧句柄 + 回退 + 一次端口重试，总共 5 轮，远低于 16 轮预算。
         let mut f = running_fake();
         f.stop_ok = false;
         let out = drive(&mut f, "stop", json!({}));
