@@ -61,14 +61,16 @@ fn pid_of(kv: &Value, key: &str) -> u64 {
 }
 
 /// 便携数据库的端口。部署时记进 kv，没记就按 PostgreSQL 的默认值。
-fn pg_port_of(kv: &Value) -> u16 {
+pub(crate) fn pg_port_of(kv: &Value) -> u16 {
     kv_state(kv)
         .get("pgport")
         .and_then(|v| v.as_u64())
         .unwrap_or(5432) as u16
 }
 
-fn uses_portable_db(kv: &Value) -> bool {
+/// 是不是用本插件自己拉起的便携 PostgreSQL。外部数据库、以及「自动」选到本机
+/// 已有 PostgreSQL 的部署，都不归本插件启停，升级流程也不许去碰它。
+pub(crate) fn uses_portable_db(kv: &Value) -> bool {
     s(kv_state(kv).get("mode")) == "portable"
 }
 
@@ -1511,7 +1513,7 @@ fn start_impl(id: u64, rq: &Rq, auto: bool) -> Value {
             need(
                 id,
                 json!({ "step": "pgup", "kv": kv, "port": port }),
-                vec![pg_start_need(&p, pg_port_of(&kv), keep)],
+                vec![pg_start_need("pgproc", &p, pg_port_of(&kv), keep)],
             )
         }
 
@@ -1725,10 +1727,14 @@ pub(crate) fn kill_need(key: &str, pid: u64, exe: &str, log: &str) -> Value {
 
 /// 便携数据库的 `proc.start`。`keep` 与 teldrive 保持一致：随软件启停时库也必须
 /// 跟着走，否则 RCGUI 退出后留一个没人管的 postgres。
-fn pg_start_need(p: &Paths, pg_port: u16, keep: bool) -> Value {
+///
+/// `key` 由调用方给：部署流程用 `pgproc`（句柄最后写进 `kv._state.pgproc`），
+/// 升级流程里临时拉起的那个库用 `pgstart`（那个库只是给健康检查用的，绝不能
+/// 冒充成用户自己的库句柄）。
+pub(crate) fn pg_start_need(key: &str, p: &Paths, pg_port: u16, keep: bool) -> Value {
     need_item(
         "proc.start",
-        "pgproc",
+        key,
         json!({
             "program": p.pg_exe(),
             "args": ["-D", p.pgdata, "-p", pg_port.to_string(), "-c", "listen_addresses=127.0.0.1"],
@@ -1736,6 +1742,45 @@ fn pg_start_need(p: &Paths, pg_port: u16, keep: bool) -> Value {
             "silent": true,
             "log": p.pg_log(),
             "keep_on_exit": keep,
+        }),
+    )
+}
+
+/// 「等便携库的端口真的通」的 `proc.run` 脚本。
+///
+/// 用 `@@PORT@@` 占位而不是 `format!`：脚本里全是 PowerShell 的 `{}` 与 `$`。
+/// 一次调用里做有界轮询（最多 15 次 × 500ms），连上就输出 `PG_READY` 并退出 0，
+/// 超时输出 `PG_TIMEOUT` 并退出 1 —— 升级流程只看这两行，不做无限等待。
+const PG_WAIT_SCRIPT: &str = r#"$ok = '0'
+for ($i = 0; $i -lt 15; $i++) {
+  try {
+    $c = New-Object Net.Sockets.TcpClient
+    $c.Connect('127.0.0.1', @@PORT@@)
+    if ($c.Connected) { $c.Close(); $ok = '1'; break }
+  } catch { }
+  Start-Sleep -Milliseconds 500
+}
+if ($ok -eq '1') { 'PG_READY'; exit 0 } else { 'PG_TIMEOUT'; exit 1 }
+"#;
+
+/// 等便携库端口就绪。`net.port_open` 只探一次，postgres 从起进程到能接连接
+/// 要几百毫秒到几秒，按轮去探会把升级流程顶出宿主预算，所以放进一次有界轮询。
+pub(crate) fn pg_port_wait_need(pg_port: u16) -> Value {
+    let script = PG_WAIT_SCRIPT.replace("@@PORT@@", &pg_port.to_string());
+    need_item(
+        "proc.run",
+        "pgwait",
+        json!({
+            "program": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-Command",
+                script,
+            ],
+            "timeout_ms": 20000,
         }),
     )
 }

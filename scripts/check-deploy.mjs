@@ -159,13 +159,16 @@ function run(action, opt = {}) {
           size: present && !p.path.endsWith(opt.zero || '__') ? 12345 : 0,
         };
       }
-      case 'net.port_open':
+      case 'net.port_open': {
+        // 便携库端口与服务端口分开算：升级时会单独探库端口，判断要不要临时起库。
+        if (+p.port === +form.pg_port) return { open: pg && pgDelay-- <= 0 };
         // 进程已经不在、端口还没释放时，头几次探测仍报「开着」。
-        if (+p.port !== +form.pg_port && !server && portLag > 0) {
+        if (!server && portLag > 0) {
           portLag--;
           return { open: true };
         }
-        return { open: +p.port === +form.pg_port ? pg && pgDelay-- <= 0 : server };
+        return { open: server };
+      }
       case 'http.download':
         return { path: p.dest, sha256: sum, bytes: 111 };
       case 'fs.read_text':
@@ -219,6 +222,15 @@ function run(action, opt = {}) {
           server = false;
           return { code: 0, stdout: 'KILLED', stderr: '' };
         }
+        // 等便携库端口的有界轮询（升级流程里 pg_port_wait_need 发的那个脚本）：
+        // 只有它带 PG_READY / PG_TIMEOUT。
+        if (script.includes('PG_READY')) {
+          if (opt.pgWaitFails) {
+            return { code: 1, stdout: 'PG_TIMEOUT', stderr: '' };
+          }
+          pg = true;
+          return { code: 0, stdout: 'PG_READY', stderr: '' };
+        }
         return {
           code: opt.rollback && k === 'health' ? 1 : 0,
           stdout:
@@ -232,9 +244,13 @@ function run(action, opt = {}) {
       }
       case 'proc.start': {
         starts.push(p);
-        if (p.program.endsWith('postgres.exe')) pg = true;
+        // 便携库与 teldrive 分开记账：升级流程会临时起库，只有这样才能断言
+        // 「库起来了 / 库停掉了 / 没有起第二个库」。句柄前缀也分开，proc.stop
+        // 才能按句柄分辨关的是哪一个。
+        const isPg = p.program.endsWith('postgres.exe');
+        if (isPg) pg = true;
         else if (p.program.endsWith('teldrive.exe')) server = true;
-        const handle = 'teldrive#' + (8 + starts.length);
+        const handle = (isPg ? 'pg#' : 'teldrive#') + (8 + starts.length);
         live.add(handle);
         return { pid: 9000 + starts.length, handle };
       }
@@ -242,6 +258,8 @@ function run(action, opt = {}) {
         // 句柄随 RCGUI 重启失效时宿主给 {stopped:false}（或直接报错），进程还在跑。
         if (opt.stopError) return { _error: 'no such handle' };
         if (opt.staleHandle) return { stopped: false };
+        // 临时库停不掉：句柄有效，但宿主回 stopped:false，进程仍在跑。
+        if (opt.pgStopStuck && String(p.handle).startsWith('pg')) return { stopped: false };
         // 按句柄区分停的是谁：teldrive 的句柄只关服务端口，便携库的句柄只关库端口。
         // 一刀切同时关两个会掩盖单侧漏停的缺陷。
         const stopped = live.delete(p.handle);
@@ -924,6 +942,143 @@ test(
   (r) => {
     assert.equal(r.body.lamp, 'err', 'must not pretend the new proxy took effect');
     assert.equal(r.starts.length, 0);
+  },
+);
+// ---------------- 0.4.3：停止态 + 便携库升级必须先临时起库 ----------------
+// 现场：点「停止」会把便携 PostgreSQL 一起停掉；这时点「升级 teldrive」，旧逻辑
+// 直接起新版 exe 做健康检查，新版连不上 5432 立刻退出并回滚，同时没有任何提示。
+function pgStarts(r) {
+  return r.starts.filter((p) => p.program.endsWith('postgres.exe'));
+}
+function tdStarts(r) {
+  return r.starts.filter((p) => p.program.endsWith('teldrive.exe'));
+}
+test(
+  'upgrade stopped portable starts and stops temp pg',
+  'update',
+  { mode: 'portable', follow: 'true', saved: { proc: null, pgproc: null, version: '2.0.14' } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    // 临时库起过一次，且是 keep_on_exit=false（只给健康检查用）。
+    assert.equal(pgStarts(r).length, 1, 'the temp database must start once');
+    assert.equal(pgStarts(r)[0].keep_on_exit, false);
+    // 库端口等到通了才起新版 teldrive。
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('PG_READY')),
+      'the database port must be awaited',
+    );
+    // 收尾：teldrive 与临时库都被停掉，版本更新到 9.9.9。
+    assert.equal(r.kv._state.proc, null, 'the service must stay stopped');
+    assert.equal(r.kv._state.pgproc, null, 'the temp database must be stopped');
+    assert.equal(r.kv._state.version, '9.9.9');
+    // 升级成功要清掉 bin 里那两个大文件，别永久留 ~180 MB。
+    const removed = r.calls.filter((c) => c.cap === 'fs.remove').map((c) => c.params.path);
+    assert(
+      removed.some((p) => p.endsWith('teldrive.new.exe')),
+      'the staged exe must be removed: ' + removed,
+    );
+    assert(
+      removed.some((p) => p.endsWith('teldrive.exe.bak')),
+      'the backup must be removed: ' + removed,
+    );
+  },
+);
+test(
+  'upgrade stopped portable rollback cleans temp pg and shows toast',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    rollback: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14', upd: { latest: '9.9.9', trusted: true } },
+  },
+  (r) => {
+    assert.equal(r.body.lamp, 'err', 'a failed health check must not report success');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    // 回滚必须真的告诉用户：红色 toast + 说明。
+    assert.equal(r.body.toast?.level, 'err', 'the rollback must raise a toast');
+    assert(r.body.toast.message.length > 0);
+    // 临时库不许泄漏。
+    assert.equal(pgStarts(r).length, 1, 'the temp database must have started once');
+    assert.equal(r.kv._state.pgproc, null, 'the temp database must be stopped on rollback');
+    // 版本号回填升级前那个，latest 才是新版。
+    assert.equal(r.body.values.cur_version, '2.0.14', 'a rollback must not claim the new version');
+    assert.equal(r.body.values.deployed_version, '2.0.14');
+    assert.equal(r.body.values.latest_version, '9.9.9');
+    assert.equal(r.kv._state.version, '2.0.14');
+    // 检查结果要留着，升级按钮不能被置灰。
+    assert.equal(r.kv._state.upd?.trusted, true, 'the check result must be kept');
+    assert.equal(r.body.enabled.update, true, 'the upgrade must stay retryable');
+  },
+);
+test(
+  'upgrade stopped portable rolls back when the temp pg never opens its port',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    pgWaitFails: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    assert.equal(r.body.lamp, 'err');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert.equal(r.body.toast?.level, 'err');
+    // 库端口一直不通：新版 teldrive 一次都不该起。
+    assert.equal(tdStarts(r).length, 0, 'no point starting teldrive against a closed database');
+    assert.equal(r.kv._state.pgproc, null, 'the started database must be stopped');
+    assert.equal(r.kv._state.version, '2.0.14');
+  },
+);
+test(
+  'upgrade running portable reuses the open database',
+  'update',
+  { mode: 'portable', follow: 'true', open: true, owned: true, pg: true },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert.equal(pgStarts(r).length, 0, 'an open database must be reused');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+  },
+);
+test(
+  'upgrade keeps the temp pg handle when it cannot be stopped',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    pgStopStuck: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    // 停不掉的临时库不能被悄悄忘掉：句柄留在 pgproc，用户点「停止」还收得掉。
+    assert(r.kv._state.pgproc?.handle, 'the live database handle must be kept');
+    assert.notEqual(r.body.lamp, 'ok', 'must not claim a clean upgrade');
+  },
+);
+test(
+  'upgrade restarts through a verified pid stop and still stops the temp pg',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    open: true,
+    rollback: true,
+    saved: { proc: { pid: 4242 }, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    // 最坏路径：pid 核验停服 + 临时起库 + 回滚 + 停库。
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the pid must be verified before killing',
+    );
+    assert.equal(r.body.toast?.level, 'err');
+    assert.equal(r.body.values.cur_version, '2.0.14');
+    // 为健康检查临时起的库同样不许泄漏。
+    assert.equal(pgStarts(r).length, 1, 'the temp database must have started once');
+    assert.equal(r.kv._state.pgproc, null, 'the temp database must be stopped');
   },
 );
 console.log({ passed, failures });

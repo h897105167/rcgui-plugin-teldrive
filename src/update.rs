@@ -71,6 +71,17 @@ pub(crate) struct Plan {
     pub new_handle: String,
     /// 升级后新进程的 pid。宿主重启后句柄全失效，只有它能停掉这个进程。
     pub new_pid: u64,
+    /// 升级前盘上真实的版本（`ver` 步探测出来的）。回滚后 `cur_version` /
+    /// `deployed_version` 必须回填它，不能拿新版本号冒充「当前版本」。
+    pub old_ver: String,
+    /// 升级前便携数据库的端口是否已经通。非便携模式恒为 `true`。
+    pub pg_open: bool,
+    /// 为了给新版做健康检查而**临时**拉起的便携 `postgres.exe` 句柄。
+    /// 升级完成或回滚时必须一并停掉，绝不留下孤儿 postgres。
+    pub temp_pg_handle: String,
+    /// 上面那个临时库最后没能停掉。收尾时把句柄写回 `pgproc`，用户点「停止」
+    /// 还能收掉它（此时 teldrive 已经是停的，不能把它的句柄写进 `proc`）。
+    pub temp_pg_left: bool,
 }
 
 impl Plan {
@@ -96,6 +107,10 @@ impl Plan {
             "handle": self.handle,
             "new_handle": self.new_handle,
             "new_pid": self.new_pid,
+            "old_ver": self.old_ver,
+            "pg_open": self.pg_open,
+            "temp_pg_handle": self.temp_pg_handle,
+            "temp_pg_left": self.temp_pg_left,
         })
     }
 
@@ -124,6 +139,13 @@ impl Plan {
             handle: s(v.get("handle")),
             new_handle: s(v.get("new_handle")),
             new_pid: v.get("new_pid").and_then(|x| x.as_u64()).unwrap_or(0),
+            old_ver: s(v.get("old_ver")),
+            pg_open: v.get("pg_open").and_then(|x| x.as_bool()).unwrap_or(false),
+            temp_pg_handle: s(v.get("temp_pg_handle")),
+            temp_pg_left: v
+                .get("temp_pg_left")
+                .and_then(|x| x.as_bool())
+                .unwrap_or(false),
         }
     }
 }
@@ -464,10 +486,16 @@ fn start_need(p: &Paths, keep: bool) -> Value {
 }
 
 fn progress_body(cur: &str, latest: &str, status: String, lamp: &str) -> Value {
+    // `deployed_version` 跟 `cur_version` 一起给：面板上「已部署版本」那一栏
+    // 读的是它，缺了就会停在上一轮的值（升级失败后还显示新版本号）。
     json!({
         "status": status,
         "lamp": lamp,
-        "values": { "cur_version": cur, "latest_version": latest },
+        "values": {
+            "cur_version": cur,
+            "deployed_version": cur,
+            "latest_version": latest,
+        },
     })
 }
 
@@ -657,6 +685,8 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
         "" => {
             let cur = cur_version(&kv);
             plan.ver = cur.clone();
+            // 先按 kv 里记的号记一份；`ver` 步探到盘上真实版本后再覆盖。
+            plan.old_ver = cur.clone();
             need(
                 id,
                 state_at("api", &kv, &plan),
@@ -675,6 +705,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             plan.arch = arch_of(&got(&rq.provided, "env"));
             let cur = cur_version(&kv);
             plan.ver = cur.clone();
+            plan.old_ver = cur.clone();
             // 没部署过就没有 exe 可换，先去「部署」页装一次。
             if p.root.is_empty() {
                 return fail(id, &t("upd.not_deployed"));
@@ -731,6 +762,8 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
         }
         "ver" => {
             let cur = detected_version(&rq.provided, "ver", &kv);
+            // 盘上真实版本就是「升级前的版本」：回滚时按它回填，别拿新版本号当当前版本。
+            plan.old_ver = cur.clone();
             let probed = version_probed(&rq.provided, "ver");
             let now = now_unix(&rq.now);
             let checked = now_local(&rq.now);
@@ -881,25 +914,33 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             }
             let handle = s(kv_state(&kv).get("proc").and_then(|v| v.get("handle")));
             plan.handle = handle.clone();
-            need(
-                id,
-                state_at("stage", &kv, &plan),
-                vec![
-                    need_item("fs.sha256", "stsha", json!({ "path": plan.stage })),
-                    need_item(
-                        "fs.copy",
-                        "bak",
-                        json!({ "from": p.teldrive_exe(), "to": plan.bak }),
-                    ),
-                    need_item("fs.sha256", "baksha", json!({ "path": plan.bak })),
-                    need_item("proc.status", "own", json!({ "handle": handle })),
-                    need_item(
-                        "net.port_open",
-                        "port",
-                        json!({ "port": port_of(&kv), "timeout_ms": 800 }),
-                    ),
-                ],
-            )
+            let mut list = vec![
+                need_item("fs.sha256", "stsha", json!({ "path": plan.stage })),
+                need_item(
+                    "fs.copy",
+                    "bak",
+                    json!({ "from": p.teldrive_exe(), "to": plan.bak }),
+                ),
+                need_item("fs.sha256", "baksha", json!({ "path": plan.bak })),
+                need_item("proc.status", "own", json!({ "handle": handle })),
+                need_item(
+                    "net.port_open",
+                    "port",
+                    json!({ "port": port_of(&kv), "timeout_ms": 800 }),
+                ),
+            ];
+            // 便携库的端口跟服务端口同一轮并行探：升级前库要是停着（用户点过
+            // 「停止」，它会连 postgres 一起停掉），起新版做健康检查之前必须先把库
+            // 临时拉起来，否则新版一连库就退出，用户看到的就是「点了升级没反应」。
+            // 多探一个端口不占轮次。
+            if crate::svc::uses_portable_db(&kv) {
+                list.push(need_item(
+                    "net.port_open",
+                    "pgport",
+                    json!({ "port": crate::svc::pg_port_of(&kv), "timeout_ms": 800 }),
+                ));
+            }
+            need(id, state_at("stage", &kv, &plan), list)
         }
         "stage" => {
             plan.stage_sha = s(got(&rq.provided, "stsha").get("sha256")).to_ascii_lowercase();
@@ -928,6 +969,13 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 .unwrap_or(false);
             plan.owned = !plan.handle.is_empty() && running;
             plan.was_running = running || open;
+            // 便携库还开着就不用临时起它；外部的库（`mode != "portable"`）不归
+            // 本插件管，这里一律当「已就绪」，免得升级去碰别人的 PostgreSQL。
+            plan.pg_open = !crate::svc::uses_portable_db(&kv)
+                || got(&rq.provided, "pgport")
+                    .get("open")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
             if open && !plan.owned {
                 // 端口有人监听，但这次没有句柄。可能是本插件上一个 RCGUI 会话起的
                 // 进程：句柄随宿主重启丢了，kv 里的 pid 还在。pid 也没有就说明不是
@@ -1020,6 +1068,64 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             }
             plan.stage_sha = exe_sha;
             // 升级前是停的，也先起一次做健康检查，检查完再停回去（见 cleanstop）。
+            //
+            // 便携库也没起的时候（「停止」会把 teldrive 和 postgres 一起停掉），
+            // 必须先把它临时拉起来并等端口真的通，否则新版 teldrive 一连库就退出，
+            // 健康检查必然失败、只能回滚 —— 用户看到的就是「点升级没反应」。
+            //
+            // 升级前服务本来就在跑、却探到库端口不通时（库被别处停了），不额外占
+            // 一轮：起库、等端口、起服务在同一轮里顺序发出去，让健康检查去判定。
+            if crate::svc::uses_portable_db(&kv) && !plan.pg_open {
+                let pg_port = crate::svc::pg_port_of(&kv);
+                if !plan.was_running {
+                    return need(
+                        id,
+                        state_at("pg_started", &kv, &plan),
+                        vec![
+                            crate::svc::pg_start_need("pgstart", &p, pg_port, false),
+                            crate::svc::pg_port_wait_need(pg_port),
+                        ],
+                    );
+                }
+                return need(
+                    id,
+                    state_at("started", &kv, &plan),
+                    vec![
+                        crate::svc::pg_start_need("pgstart", &p, pg_port, keep),
+                        crate::svc::pg_port_wait_need(pg_port),
+                        start_need(&p, keep),
+                    ],
+                );
+            }
+            need(
+                id,
+                state_at("started", &kv, &plan),
+                vec![start_need(&p, keep)],
+            )
+        }
+        // 临时拉起的便携库：起不来或端口等不到就回滚，绝不把新版 teldrive 起在
+        // 一个连不上库的环境里陪跑（那样只能白回滚一次，还给用户留一堆日志）。
+        "pg_started" => {
+            if let Some(e) = got_err(&rq.provided, "pgstart") {
+                plan.stage_sha = e;
+                return rollback(id, &kv, &plan, "upd.pg_start_fail", false);
+            }
+            let pg_handle = s(got(&rq.provided, "pgstart").get("handle"));
+            if pg_handle.is_empty() {
+                plan.stage_sha = t("upd.pg_nohandle");
+                return rollback(id, &kv, &plan, "upd.pg_start_fail", false);
+            }
+            // 句柄先记下：下面不管是继续还是回滚，这个库都是本插件起的，必须收掉。
+            plan.temp_pg_handle = pg_handle;
+            let wait = got(&rq.provided, "pgwait");
+            let ready = got_err(&rq.provided, "pgwait").is_none()
+                && s(wait.get("stdout")).contains("PG_READY");
+            if !ready {
+                let out = s(wait.get("stdout"));
+                let err = s(wait.get("stderr"));
+                plan.stage_sha = if out.trim().is_empty() { err } else { out };
+                return rollback(id, &kv, &plan, "upd.pg_start_fail", false);
+            }
             need(
                 id,
                 state_at("started", &kv, &plan),
@@ -1027,6 +1133,12 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             )
         }
         "started" => {
+            // 「运行态却发现库没开」那条路把起库、等端口、起服务放在同一轮发出去，
+            // 库句柄这里才拿得到。**必须在判断 teldrive 起没起来之前**先记下来：
+            // teldrive 起失败要回滚，那个库同样得收掉，否则就是孤儿 postgres。
+            if plan.temp_pg_handle.is_empty() {
+                plan.temp_pg_handle = s(got(&rq.provided, "pgstart").get("handle"));
+            }
             if let Some(e) = got_err(&rq.provided, "started") {
                 plan.stage_sha = e;
                 return rollback(id, &kv, &plan, "upd.start_fail", false);
@@ -1039,7 +1151,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             if plan.new_handle.is_empty() {
                 // exe 已经换掉了，但拿不到句柄：既停不掉新进程，也不能断定端口上是它。
                 // 这时按「回滚」处理会再起一份旧进程跟它抢端口，所以只如实报告。
-                return started_unknown(id, &plan);
+                return started_unknown(id, &kv, &plan);
             }
             need(
                 id,
@@ -1072,15 +1184,21 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             if plan.was_running {
                 cleanup_need(id, &kv, &plan)
             } else {
-                need(
-                    id,
-                    state_at("cleanstop", &kv, &plan),
-                    vec![need_item(
+                // 先停 teldrive、再停为健康检查临时拉起的便携库：顺序反了的话
+                // teldrive 会先看到库已关闭，日志里留一串连库失败。
+                let mut list = vec![need_item(
+                    "proc.stop",
+                    "stopnew",
+                    json!({ "handle": plan.new_handle }),
+                )];
+                if !plan.temp_pg_handle.is_empty() {
+                    list.push(need_item(
                         "proc.stop",
-                        "stopnew",
-                        json!({ "handle": plan.new_handle }),
-                    )],
-                )
+                        "stoppg",
+                        json!({ "handle": plan.temp_pg_handle }),
+                    ));
+                }
+                need(id, state_at("cleanstop", &kv, &plan), list)
             }
         }
         "cleanstop" => {
@@ -1091,12 +1209,24 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                     .get("stopped")
                     .and_then(|v| v.as_bool())
                     == Some(true);
-            cleanup_need_with(
-                id,
-                &kv,
-                &plan,
-                if ok { None } else { Some("upd.stop_restore") },
-            )
+            // 临时库的停止结果也要看：句柄有效却回 {stopped:false} 说明它可能还在跑，
+            // 收尾时把句柄留在 pgproc 里，用户点「停止」还能把它收掉。
+            let pg_ok = plan.temp_pg_handle.is_empty()
+                || (got_err(&rq.provided, "stoppg").is_none()
+                    && got(&rq.provided, "stoppg")
+                        .get("stopped")
+                        .and_then(|v| v.as_bool())
+                        == Some(true));
+            let mut plan2 = plan.clone();
+            plan2.temp_pg_left = !pg_ok;
+            let warn = if !ok {
+                Some(t("upd.stop_restore"))
+            } else if !pg_ok {
+                Some(f(&t("upd.pg_stop_restore"), &[&plan.temp_pg_handle]))
+            } else {
+                None
+            };
+            cleanup_need_with(id, &kv, &plan2, warn, !ok)
         }
         "clean" => {
             // 正常路径上 stage_sha 放的是 exe 的哈希；放别的说明前面的步骤留了警告
@@ -1135,16 +1265,35 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             let ver = plan.ver.clone();
             // 新进程要是没停掉就不能把句柄丢掉：否则它还活着，插件却认不出来了。
             // pid 也一起写回：宿主重启后句柄全失效，只剩它能停掉这个进程。
-            let running = plan.was_running || !warn.is_empty();
+            //
+            // `owned` 在这里放「停「停止」那一步的 teldrive 是否还活着」（见
+            // cleanup_need_with），`temp_pg_left` 单独表示临时库没停掉 —— 两者
+            // 不能混：临时库剩着的时候 teldrive 是停的，写进 proc 会让面板谎报。
+            let running = plan.was_running || plan.owned;
             let proc = if running {
                 proc_state(&plan.new_handle, plan.new_pid)
             } else {
                 Value::Null
             };
+            // 临时拉起的便携库怎么收尾：
+            // - 升级前跑着、却临时起过库（端口探测失败造成的）：库留着，句柄写回
+            //   pgproc，之后「停止」还管得着；
+            // - 没能停掉：句柄也写回 pgproc，别把一个活着的 postgres 变成孤儿；
+            // - 已经停回：清掉 kv 里可能残留的库句柄。
+            let pgproc = if plan.temp_pg_handle.is_empty() {
+                None
+            } else if plan.was_running || plan.temp_pg_left {
+                Some(proc_state(&plan.temp_pg_handle, 0))
+            } else {
+                Some(Value::Null)
+            };
             let kv2 = kv.clone();
             let ops = vec![state_op(&kv2, move |m| {
                 m.insert("version".to_string(), json!(ver));
                 m.insert("proc".to_string(), proc);
+                if let Some(pg) = pgproc {
+                    m.insert("pgproc".to_string(), pg);
+                }
                 m.insert("upd".to_string(), json!({}));
             })];
             done_ops(id, ops, body)
@@ -1155,9 +1304,13 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             let r = got(&rq.provided, "rb1");
             let stopped = got_err(&rq.provided, "rb1").is_none()
                 && r.get("stopped").and_then(|v| v.as_bool()) == Some(true);
+            // 临时库的停止结果：没停掉就记到 plan 里，收尾把句柄写回 pgproc。
+            if rq.provided.get("rbpg").is_some() {
+                plan.temp_pg_left = !pg_stopped(&rq.provided, "rbpg");
+            }
             if !stopped {
                 // 新进程还在跑：这时候覆盖 exe 会写出半个文件，也没有东西可恢复。
-                return rb_failed(id, &plan, "upd.rolled_broken_stop");
+                return rb_failed(id, &kv, &plan, "upd.rolled_broken_stop");
             }
             need(
                 id,
@@ -1173,14 +1326,19 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             )
         }
         "rb_copy" => {
+            // 回滚是「新进程没起来」那一路直接走到这里的：临时库的停止结果就在
+            // 这一轮里，没停掉就记下来，收尾把句柄写回 pgproc。
+            if rq.provided.get("rbpg").is_some() {
+                plan.temp_pg_left = plan.temp_pg_left || !pg_stopped(&rq.provided, "rbpg");
+            }
             let back = s(got(&rq.provided, "rb2sha").get("sha256")).to_ascii_lowercase();
             if got_err(&rq.provided, "rb2").is_some() || !is_sha256(&back) {
-                return rb_failed(id, &plan, "upd.rolled_broken_restore");
+                return rb_failed(id, &kv, &plan, "upd.rolled_broken_restore");
             }
             if !is_sha256(&plan.backup_sha) || back != plan.backup_sha {
                 // 写回去的东西跟备份不是同一个文件：不能算恢复成功。
                 plan.stage_sha = f(&t("upd.rb_hash_detail"), &[&plan.backup_sha, &back]);
-                return rb_failed(id, &plan, "upd.rolled_broken_hash");
+                return rb_failed(id, &kv, &plan, "upd.rolled_broken_hash");
             }
             if plan.was_running {
                 need(
@@ -1195,13 +1353,13 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
         "rb_start" => {
             if let Some(e) = got_err(&rq.provided, "started") {
                 plan.stage_sha = e;
-                return rb_failed(id, &plan, "upd.rolled_broken_start");
+                return rb_failed(id, &kv, &plan, "upd.rolled_broken_start");
             }
             let h = s(got(&rq.provided, "started").get("handle"));
             if h.is_empty() {
                 // 启起来了却拿不到句柄：不能说「已恢复运行」，也记不下能管它的句柄。
                 plan.stage_sha = t("upd.rb_nohandle");
-                return rb_failed(id, &plan, "upd.rolled_broken_start");
+                return rb_failed(id, &kv, &plan, "upd.rolled_broken_start");
             }
             plan.new_handle = h;
             plan.new_pid = got(&rq.provided, "started")
@@ -1210,8 +1368,43 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 .unwrap_or(0);
             finalize_rollback(id, &kv, &plan, true)
         }
+        // 新进程拿不到句柄、又要收掉临时便携库时的收尾。备份 `teldrive.exe.bak`
+        // 故意留着：这种状态下 exe 已经换掉、新进程又认不出来，用户可能还想手动
+        // 换回旧版，删掉备份就是把最后一条退路也堵上。
+        "unknown_stop" => {
+            let pg_ok = pg_stopped(&rq.provided, "stoppg");
+            let mut plan2 = plan.clone();
+            plan2.temp_pg_left = !pg_ok;
+            finish_unknown(id, &kv, &plan2)
+        }
         _ => fail(id, &t("action.unknown")),
     }
+}
+
+/// `started_unknown` 的收尾：如实报告，临时库停了就清掉 kv 里残留的库句柄。
+fn finish_unknown(id: u64, kv: &Value, plan: &Plan) -> Value {
+    let mut body = started_unknown_body(plan);
+    if plan.temp_pg_left && !plan.temp_pg_handle.is_empty() {
+        body["status"] = json!(f(
+            &t("upd.started_unknown_pg"),
+            &[&plan.ver, &plan.temp_pg_handle]
+        ));
+        // 库还活着：句柄留在 pgproc，用户点「停止」还收得掉它。
+        let pg = proc_state(&plan.temp_pg_handle, 0);
+        let kv2 = kv.clone();
+        let ops = vec![state_op(&kv2, move |m| {
+            m.insert("pgproc".to_string(), pg);
+        })];
+        return done_ops(id, ops, body);
+    }
+    if plan.temp_pg_handle.is_empty() {
+        return done(id, body);
+    }
+    let kv2 = kv.clone();
+    let ops = vec![state_op(&kv2, |m| {
+        m.insert("pgproc".to_string(), Value::Null);
+    })];
+    done_ops(id, ops, body)
 }
 
 /// 覆盖 exe 并重新算哈希核对（写文件和算哈希放同一轮）。
@@ -1232,21 +1425,61 @@ fn replace_need(id: u64, kv: &Value, plan: &Plan) -> Value {
 }
 
 fn cleanup_need(id: u64, kv: &Value, plan: &Plan) -> Value {
-    cleanup_need_with(id, kv, plan, None)
+    cleanup_need_with(id, kv, plan, None, false)
 }
 
-/// 删掉下载的 zip 和解包目录。删不掉不算升级失败，下轮升级开始时还会再清一次。
-fn cleanup_need_with(id: u64, kv: &Value, plan: &Plan, warn: Option<&str>) -> Value {
+/// 删掉下载的 zip、解包目录，以及升级成功后 bin 里那两个大文件
+/// （`teldrive.new.exe` 与 `teldrive.exe.bak`，一个约 90 MB）。
+///
+/// 删不掉不算升级失败，下轮升级开始时还会再清一次。
+///
+/// `keep_proc`：新起的 teldrive 没停回去，句柄必须留在 `proc` 里，否则它还活着、
+/// 插件却认不出来（用户点停止会被拒，再升级也会以为端口上是别人的）。
+fn cleanup_need_with(
+    id: u64,
+    kv: &Value,
+    plan: &Plan,
+    warn: Option<String>,
+    keep_proc: bool,
+) -> Value {
     let mut plan2 = plan.clone();
-    plan2.stage_sha = warn.map(|k| t(k)).unwrap_or_default();
-    need(
-        id,
-        state_at("clean", kv, &plan2),
-        vec![
-            need_item("fs.remove", "rmzip", json!({ "path": plan.zip_path })),
-            need_item("fs.remove", "rmunz", json!({ "path": plan.unpack })),
-        ],
-    )
+    plan2.stage_sha = warn.unwrap_or_default();
+    plan2.owned = keep_proc;
+    let mut list = vec![
+        need_item("fs.remove", "rmzip", json!({ "path": plan.zip_path })),
+        need_item("fs.remove", "rmunz", json!({ "path": plan.unpack })),
+    ];
+    // 升级已经成功，暂存文件与备份就没用了。不删的话每升一次级，bin 目录里
+    // 就永久留下约 180 MB。
+    if !plan.stage.is_empty() {
+        list.push(need_item("fs.remove", "rmstage", json!({ "path": plan.stage })));
+    }
+    if !plan.bak.is_empty() {
+        list.push(need_item("fs.remove", "rmbak", json!({ "path": plan.bak })));
+    }
+    need(id, state_at("clean", kv, &plan2), list)
+}
+
+/// 回滚里「停临时库」的结果：句柄有效、宿主回 `stopped:true` 才算停掉了。
+fn pg_stopped(provided: &Value, key: &str) -> bool {
+    got_err(provided, key).is_none()
+        && got(provided, key)
+            .get("stopped")
+            .and_then(|v| v.as_bool())
+            == Some(true)
+}
+
+/// 回滚时把临时拉起的便携库也停掉，绝不留下孤儿 `postgres.exe`。
+///
+/// 放进同一轮的 `list` 里（宿主按序执行 need）：先停新进程、再停库。
+fn push_pg_stop(list: &mut Vec<Value>, plan: &Plan, key: &str) {
+    if !plan.temp_pg_handle.is_empty() {
+        list.push(need_item(
+            "proc.stop",
+            key,
+            json!({ "handle": plan.temp_pg_handle }),
+        ));
+    }
 }
 
 fn rollback(id: u64, kv: &Value, plan: &Plan, key: &str, new_running: bool) -> Value {
@@ -1254,52 +1487,89 @@ fn rollback(id: u64, kv: &Value, plan: &Plan, key: &str, new_running: bool) -> V
     plan2.stage_sha = f(&t(key), &[&plan.stage_sha]);
     plan2.owned = new_running;
     if new_running && !plan.new_handle.is_empty() {
-        need(
-            id,
-            state_at("rb_stop", kv, &plan2),
-            vec![need_item(
-                "proc.stop",
-                "rb1",
-                json!({ "handle": plan.new_handle }),
-            )],
-        )
+        // 显式 `Vec<Value>`：下面还要把临时库那一条推进来，先建好再 push，
+        // 别让 `vec!` 宏的单个元素被 rustfmt 折成一行。
+        let mut list: Vec<Value> = Vec::new();
+        list.push(need_item(
+            "proc.stop",
+            "rb1",
+            json!({ "handle": plan.new_handle }),
+        ));
+        push_pg_stop(&mut list, plan, "rbpg");
+        need(id, state_at("rb_stop", kv, &plan2), list)
     } else {
         let p = paths_of(kv);
-        need(
-            id,
-            state_at("rb_copy", kv, &plan2),
-            vec![
-                need_item(
-                    "fs.copy",
-                    "rb2",
-                    json!({ "from": plan.bak, "to": p.teldrive_exe() }),
-                ),
-                need_item("fs.sha256", "rb2sha", json!({ "path": p.teldrive_exe() })),
-            ],
-        )
+        let mut list = vec![
+            need_item(
+                "fs.copy",
+                "rb2",
+                json!({ "from": plan.bak, "to": p.teldrive_exe() }),
+            ),
+            need_item("fs.sha256", "rb2sha", json!({ "path": p.teldrive_exe() })),
+        ];
+        // 新进程没起来（或起不来）：临时库仍然要收掉，同一轮里顺序发出去。
+        push_pg_stop(&mut list, plan, "rbpg");
+        need(id, state_at("rb_copy", kv, &plan2), list)
     }
 }
 
-fn rb_failed(id: u64, plan: &Plan, key: &str) -> Value {
-    let mut body = progress_body(&plan.ver, &plan.ver, f(&t(key), &[&plan.stage_sha]), "err");
+/// 回滚彻底失败时的收尾：照样要弹红色 toast（0.4.3 这里漏了，用户只看到面板
+/// 一句话，体感就是「点升级毫无反应」），并把没停掉的临时库句柄留在 pgproc。
+fn rb_failed(id: u64, kv: &Value, plan: &Plan, key: &str) -> Value {
+    let text = f(&t(key), &[&plan.stage_sha]);
+    let mut body = progress_body(&old_of(kv, plan), &plan.ver, text.clone(), "err");
+    body["toast"] = json!({ "level": "err", "message": &text });
     body["hints"] = json!({ "hint_upd": t("upd.rolled_broken_hint") });
-    done(id, body)
+    // 临时库没停掉：句柄写回 pgproc，否则那个 postgres 就再也管不着了。
+    let pgproc = if plan.temp_pg_left && !plan.temp_pg_handle.is_empty() {
+        Some(proc_state(&plan.temp_pg_handle, 0))
+    } else {
+        None
+    };
+    let kv2 = kv.clone();
+    let ops = vec![state_op(&kv2, move |m| {
+        if let Some(pg) = pgproc {
+            m.insert("pgproc".to_string(), pg);
+        }
+    })];
+    done_ops(id, ops, body)
 }
 
 /// 新 exe 已经落到盘上，但宿主没给出新进程的句柄。
 ///
 /// 这种时候既不能假装失败得上一个「已恢复」的结论（恢复旧 exe 再起一次，会和
 /// 那个还活着、却认不出来的新进程同时抢端口），也不能替用户拍板停掉它。所以
-/// 什么都不做：不动 kv、不发任何进程动作，把现状和该查什么写进结果。
-fn started_unknown(id: u64, plan: &Plan) -> Value {
-    let mut body = progress_body(
-        &plan.ver,
-        &plan.ver,
-        f(&t("upd.started_unknown"), &[&plan.ver]),
-        "err",
-    );
+/// 不动 exe、不发任何进程动作，把现状和该查什么写进结果。
+///
+/// 唯一要做的是把「为了做健康检查而临时拉起」的便携库收掉：那个库是本插件起的，
+/// 和认不出来的新进程无关，留着就是孤儿。它需要一个 `proc.stop`，所以要多一轮。
+fn started_unknown(id: u64, kv: &Value, plan: &Plan) -> Value {
+    if plan.temp_pg_handle.is_empty() {
+        return done(id, started_unknown_body(plan));
+    }
+    let mut plan2 = plan.clone();
+    plan2.temp_pg_left = true;
+    need(
+        id,
+        state_at("unknown_stop", kv, &plan2),
+        vec![need_item(
+            "proc.stop",
+            "stoppg",
+            json!({ "handle": plan.temp_pg_handle }),
+        )],
+    )
+}
+
+fn started_unknown_body(plan: &Plan) -> Value {
+    let text = f(&t("upd.started_unknown"), &[&plan.ver]);
+    // 这里 exe 确实已经换成新版了，`cur_version` 就照实填新版 —— 与回滚不同，
+    // 没有「原来的 exe 已恢复」这回事。
+    let mut body = progress_body(&plan.ver, &plan.ver, text.clone(), "err");
+    body["toast"] = json!({ "level": "err", "message": &text });
     body["hints"] = json!({ "hint_upd": t("upd.rolled_broken_hint") });
-    done(id, body)
+    // 检查结果仍然可信：别把升级按钮置灰，用户处理后可以直接再试。
+    body["enabled"] = json!({ "check_update": true, "update": true });
+    body
 }
 
 /// 写回 `_state.proc`。pid 为 0（旧宿主没给）时只写句柄，别塞一个假 pid 进去。
@@ -1311,16 +1581,31 @@ fn proc_state(handle: &str, pid: u64) -> Value {
     }
 }
 
+/// 升级前盘上的真实版本。回滚时 `cur_version` / `deployed_version` 必须回填它，
+/// 不能拿 `plan.ver`（新版本号）冒充「当前版本」。
+fn old_of(kv: &Value, plan: &Plan) -> String {
+    if plan.old_ver.is_empty() {
+        cur_version(kv)
+    } else {
+        plan.old_ver.clone()
+    }
+}
+
 fn finalize_rollback(id: u64, kv: &Value, plan: &Plan, started: bool) -> Value {
+    let old = old_of(kv, plan);
     let status = if plan.was_running && started {
         f(&t("upd.rolled_running"), &[&plan.stage_sha])
     } else {
         f(&t("upd.rolled_stopped"), &[&plan.stage_sha])
     };
-    let mut body = progress_body(&plan.ver, &plan.ver, status, "err");
+    // 版本号填回升级前那个：升级没成，面板上的「当前版本」不能显示成新版本，
+    // 否则用户以为升级成功、再看日志才发现回滚了。
+    let mut body = progress_body(&old, &plan.ver, status.clone(), "err");
+    body["toast"] = json!({ "level": "err", "message": &status });
     body["hints"] = json!({ "hint_upd": t("upd.rolled_hint") });
-    // 版本号保持原样：升级没成，kv 里不该出现新版本。
-    //
+    // 回滚结束，升级按钮必须立刻能再点：0.4.3 把 `upd` 清成 `{}`，宿主读不到
+    // `trusted` 就把按钮置灰，用户体感是「点了升级毫无反应」。
+    body["enabled"] = json!({ "check_update": true, "update": true });
     // 旧进程要是已经用原参数起来了，句柄必须留在 kv 里：进程活着而插件认不出来，
     // 之后用户点停止会被拒，再次升级也会以为「端口上的不是自己的」而拒绝。
     // 没重启成功（或本来就没在跑）时不要动 proc，别把仍然有效的旧句柄抹掉。
@@ -1329,12 +1614,22 @@ fn finalize_rollback(id: u64, kv: &Value, plan: &Plan, started: bool) -> Value {
     } else {
         None
     };
+    // 临时拉起的便携库：没停掉就把句柄留在 pgproc，别让它变成孤儿。
+    let pg = if plan.temp_pg_left && !plan.temp_pg_handle.is_empty() {
+        Some(proc_state(&plan.temp_pg_handle, 0))
+    } else {
+        None
+    };
     let kv2 = kv.clone();
     let ops = vec![state_op(&kv2, move |m| {
         if let Some(proc) = keep {
             m.insert("proc".to_string(), proc);
         }
-        m.insert("upd".to_string(), json!({}));
+        if let Some(pg) = pg {
+            m.insert("pgproc".to_string(), pg);
+        }
+        // 不清 `upd`：保留上次检查结果（`latest` / `trusted` / `sha256`），
+        // 面板才能显示「有新版本、可以重试」。
     })];
     done_ops(id, ops, body)
 }
@@ -1406,9 +1701,25 @@ mod tests {
         health_calls: usize,
         copy_fails: Vec<String>,
         calls: Vec<String>,
+        /// `cap/key` 形式，用来断言某一轮具体发了哪几个动作（`calls` 只有 cap）。
+        tags: Vec<String>,
         /// 每次 `proc.start` 的完整参数：用来断言 `keep_on_exit` 跟着「随软件启停」走。
         start_params: Vec<Value>,
         states: Vec<Value>,
+        /// 便携数据库端口是否通（升级时靠它决定要不要临时起库）
+        pg_open: bool,
+        /// 起便携库时回错（库起不来）
+        pg_start_fails: bool,
+        /// 起便携库但不给句柄
+        pg_start_nohandle: bool,
+        /// 库端口能不能等到通（false = 等满 15 次仍超时）
+        pg_ready: bool,
+        /// 停库时回 {stopped:false}（库停不掉）
+        pg_stop_stopped: bool,
+        /// 起过几次便携库
+        pg_starts: usize,
+        /// 停过几次便携库
+        pg_stops: usize,
     }
 
     impl Fake {
@@ -1443,8 +1754,16 @@ mod tests {
                 health_calls: 0,
                 copy_fails: vec![],
                 calls: vec![],
+                tags: vec![],
                 start_params: vec![],
                 states: vec![],
+                pg_open: false,
+                pg_start_fails: false,
+                pg_start_nohandle: false,
+                pg_ready: true,
+                pg_stop_stopped: true,
+                pg_starts: 0,
+                pg_stops: 0,
             }
         }
 
@@ -1535,6 +1854,14 @@ mod tests {
                     let handle = s(params.get("handle"));
                     if !self.handles.iter().any(|h| h == &handle) {
                         Fake::err("不认识这个进程句柄")
+                    } else if handle.starts_with("pg#") {
+                        // 便携库的句柄：单独数，库的停止结果与 teldrive 互不影响。
+                        self.pg_stops += 1;
+                        let stopped = self.pg_stop_stopped;
+                        if stopped {
+                            self.pg_open = false;
+                        }
+                        json!({ "stopped": stopped })
                     } else {
                         // 第几次调用（calls 里已含本次）：用来让后面的那次停失败
                         let nth = self.calls.iter().filter(|c| *c == "proc.stop").count();
@@ -1543,6 +1870,24 @@ mod tests {
                 }
                 "proc.start" => {
                     self.start_params.push(params.clone());
+                    let program = s(params.get("program"));
+                    if program.ends_with("postgres.exe") {
+                        // 便携库：独立的失败/无句柄开关，句柄以 pg# 开头，
+                        // 停的时候才能跟 teldrive 分开数。
+                        self.pg_starts += 1;
+                        if self.pg_start_fails {
+                            return Fake::err("postgres 启动后立刻退出（退出码 1）");
+                        }
+                        if self.pg_start_nohandle {
+                            return json!({ "handle": "", "pid": 5433 });
+                        }
+                        if self.pg_ready {
+                            self.pg_open = true;
+                        }
+                        let h = format!("pg#{}", self.pg_starts + 8);
+                        self.handles.push(h.clone());
+                        return json!({ "handle": h, "pid": 5433 });
+                    }
                     if self.start_fails {
                         Fake::err("进程启动后立刻退出（退出码 1）")
                     } else if self.start_nohandle {
@@ -1572,6 +1917,14 @@ mod tests {
                             self.port_open = false;
                         }
                         json!({ "code": 0, "stdout": self.kill_out, "stderr": "" })
+                    } else if script.contains("PG_READY") {
+                        // 等便携库端口的那个有界轮询脚本。
+                        if self.pg_ready {
+                            self.pg_open = true;
+                            json!({ "code": 0, "stdout": "PG_READY", "stderr": "" })
+                        } else {
+                            json!({ "code": 1, "stdout": "PG_TIMEOUT", "stderr": "" })
+                        }
                     } else {
                         self.health_calls += 1;
                         json!({
@@ -1581,7 +1934,14 @@ mod tests {
                         })
                     }
                 }
-                "net.port_open" => json!({ "open": self.port_open }),
+                "net.port_open" => {
+                    let port = params.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                    if port == 5432 {
+                        json!({ "open": self.pg_open })
+                    } else {
+                        json!({ "open": self.port_open })
+                    }
+                }
                 other => panic!("unexpected capability in test: {other}"),
             }
         }
@@ -1593,9 +1953,18 @@ mod tests {
     }
 
     fn drive_with(f: &mut Fake, action: &str, form: Value) -> Value {
+        let (out, _) = drive_rounds(f, action, form);
+        out
+    }
+
+    /// 同 [`drive_with`]，另外把用掉的轮数带回来：宿主对 `method: "request"`
+    /// 只给 16 轮，升级各条路径必须严格落在预算内。
+    fn drive_rounds(f: &mut Fake, action: &str, form: Value) -> (Value, usize) {
         let mut provided = Map::new();
         let mut state = Value::Null;
+        let mut rounds = 0;
         for _ in 0..24 {
+            rounds += 1;
             let params = json!({
                 "action": action,
                 "form": form,
@@ -1613,13 +1982,14 @@ mod tests {
                     let key = s(item.get("key"));
                     let p = item.get("params").cloned().unwrap_or(Value::Null);
                     f.calls.push(cap.clone());
+                    f.tags.push(format!("{cap}/{key}"));
                     let v = f.answer(&cap, &p);
                     provided.insert(key, v);
                 }
                 state = out.get("state").cloned().unwrap_or(Value::Null);
                 continue;
             }
-            return out;
+            return (out, rounds);
         }
         panic!("状态机 24 轮内没有结束");
     }
@@ -1633,6 +2003,19 @@ mod tests {
 
     fn status_of(out: &Value) -> String {
         s(body_of(out).get("status"))
+    }
+
+    /// 收尾那一轮写进 `_state` 的东西（`kv.set` 的 value）。
+    fn kv_set_value(out: &Value) -> Value {
+        out.get("ops")
+            .and_then(|v| v.as_array())
+            .and_then(|a| {
+                a.iter()
+                    .find(|op| op.get("key").and_then(|k| k.as_str()) == Some("_state"))
+            })
+            .and_then(|op| op.get("value"))
+            .cloned()
+            .unwrap_or(Value::Null)
     }
 
     #[test]
@@ -2407,6 +2790,256 @@ mod tests {
             1,
             "only the zip is downloaded: {:?}",
             f.calls
+        );
+    }
+
+    // ---------------- 停止态 + 便携库：临时起库做健康检查，收尾必须停掉 ----------------
+
+    /// 便携库的 kv：`mode == "portable"` 才会在升级时探库端口、临时起库。
+    fn portable_kv() -> Value {
+        json!({ "root": "C:\\data\\plugins\\teldrive", "port": 8080,
+                "mode": "portable", "pgport": 5432, "version": "2.0.14",
+                "proc": { "handle": "teldrive#1" },
+                "upd": { "latest": NEW_VER, "trusted": true, "sha256": SUM } })
+    }
+
+    #[test]
+    fn a_stopped_portable_service_starts_temp_pg_for_health_and_stops_both() {
+        let mut f = Fake::new();
+        f.kv = portable_kv();
+        // 现场：点过「停止」之后 teldrive 和便携库都是停的。
+        f.port_open = false;
+        f.pg_open = false;
+        f.running = false;
+        let (out, rounds) = drive_rounds(&mut f, "update", json!({}));
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        assert!(rounds <= 16, "took {rounds} rounds");
+        // 起过临时库，且是 keep_on_exit=false（它只是给健康检查用的）。
+        assert_eq!(f.pg_starts, 1, "the temp database must be started once");
+        let pg_start = f
+            .start_params
+            .iter()
+            .find(|p| s(p.get("program")).ends_with("postgres.exe"))
+            .expect("a postgres start")
+            .clone();
+        assert_eq!(
+            pg_start.get("keep_on_exit").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        // 库端口真的等到了（不是靠 net.port_open 探一次就下结论）。
+        assert!(
+            f.calls.iter().any(|c| c == "proc.run"),
+            "the port wait must run: {:?}",
+            f.calls
+        );
+        // 收尾：teldrive 与临时库都被停掉。
+        assert_eq!(f.pg_stops, 1, "the temp database must be stopped once");
+        assert!(
+            f.states
+                .iter()
+                .any(|s| s.get("step").and_then(|v| v.as_str()) == Some("cleanstop")),
+            "cleanstop step must be reached"
+        );
+        // bin 里那两个大文件必须清掉，不能永久残留 ~180 MB。
+        let clean_step = f
+            .states
+            .iter()
+            .find(|s| s.get("step").and_then(|v| v.as_str()) == Some("clean"))
+            .cloned()
+            .expect("clean step");
+        let plan = Plan::of(clean_step.get("plan").unwrap_or(&Value::Null));
+        assert!(plan.stage.ends_with("teldrive.new.exe"), "{:?}", plan.stage);
+        assert!(plan.bak.ends_with("teldrive.exe.bak"), "{:?}", plan.bak);
+        assert!(
+            !plan.temp_pg_left,
+            "a stopped temp database must be reported as stopped"
+        );
+        // 版本更新到新版，且没有残留的库句柄。
+        let ops = format!("{:?}", out.get("ops"));
+        assert!(ops.contains(NEW_VER), "version not written: {ops}");
+        assert!(
+            ops.contains("pgproc") && ops.contains("Null"),
+            "the temp database handle must be cleared: {ops}"
+        );
+    }
+
+    #[test]
+    fn a_stopped_portable_service_stops_temp_pg_on_rollback() {
+        let mut f = Fake::new();
+        f.kv = portable_kv();
+        f.port_open = false;
+        f.pg_open = false;
+        f.running = false;
+        f.health_ok = false;
+        let (out, rounds) = drive_rounds(&mut f, "update", json!({}));
+        let body = body_of(&out);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("err"));
+        assert!(rounds <= 16, "took {rounds} rounds");
+        assert_eq!(f.pg_starts, 1);
+        assert_eq!(f.pg_stops, 1, "the temp database must not be left behind");
+        // 回滚必须弹红色 toast（0.4.3 这里什么都没有，用户以为点了没反应）。
+        assert_eq!(
+            body.get("toast")
+                .and_then(|v| v.get("level"))
+                .and_then(|v| v.as_str()),
+            Some("err"),
+            "a rollback must tell the user"
+        );
+        // 版本号回填升级前那个，latest 是新版。
+        let values = body.get("values").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            values.get("cur_version").and_then(|v| v.as_str()),
+            Some("2.0.14"),
+            "a failed upgrade must not claim the new version"
+        );
+        assert_eq!(
+            values.get("deployed_version").and_then(|v| v.as_str()),
+            Some("2.0.14")
+        );
+        assert_eq!(
+            values.get("latest_version").and_then(|v| v.as_str()),
+            Some(NEW_VER)
+        );
+        // 升级按钮不能被置灰，用户可以立刻重试。
+        assert_eq!(
+            body.get("enabled")
+                .and_then(|v| v.get("update"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        // `upd` 不许被清空，否则宿主读不到 trusted 会把按钮变灰。
+        let ops = format!("{:?}", out.get("ops"));
+        assert!(
+            ops.contains("trusted"),
+            "the check result must be kept: {ops}"
+        );
+        // `version` 不能被写成新版：升级没成，盘上还是旧 exe。
+        let written = kv_set_value(&out);
+        assert_ne!(
+            written.get("version").and_then(|v| v.as_str()),
+            Some(NEW_VER),
+            "a rollback must not write the new version: {written}"
+        );
+    }
+
+    #[test]
+    fn a_portable_service_that_cannot_start_the_database_rolls_back_and_cleans_up() {
+        // 情形 B：临时库根本起不来 —— 不该白起一次新版 teldrive，直接回滚。
+        let mut f = Fake::new();
+        f.kv = portable_kv();
+        f.port_open = false;
+        f.pg_open = false;
+        f.running = false;
+        f.pg_start_fails = true;
+        let (out, rounds) = drive_rounds(&mut f, "update", json!({}));
+        let body = body_of(&out);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("err"));
+        assert!(rounds <= 16, "took {rounds} rounds");
+        assert_eq!(
+            body.get("toast")
+                .and_then(|v| v.get("level"))
+                .and_then(|v| v.as_str()),
+            Some("err")
+        );
+        // 库没起来就没有库可停，但新版 teldrive 一次都不该起。
+        assert_eq!(f.pg_stops, 0);
+        assert!(
+            !f.start_params
+                .iter()
+                .any(|p| s(p.get("program")).ends_with("teldrive.exe")),
+            "the new teldrive must not start without a database"
+        );
+        let values = body.get("values").cloned().unwrap_or(Value::Null);
+        assert_eq!(
+            values.get("cur_version").and_then(|v| v.as_str()),
+            Some("2.0.14")
+        );
+    }
+
+    #[test]
+    fn a_portable_service_whose_port_never_opens_rolls_back_and_stops_the_temp_database() {
+        // 情形 C：库进程起来了，端口却一直等不到 —— 必须回滚并停掉那个库。
+        let mut f = Fake::new();
+        f.kv = portable_kv();
+        f.port_open = false;
+        f.pg_open = false;
+        f.running = false;
+        f.pg_ready = false;
+        let (out, rounds) = drive_rounds(&mut f, "update", json!({}));
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("err")
+        );
+        assert!(rounds <= 16, "took {rounds} rounds");
+        assert_eq!(f.pg_starts, 1);
+        assert_eq!(f.pg_stops, 1, "the started database must be stopped");
+        assert!(
+            !f.start_params
+                .iter()
+                .any(|p| s(p.get("program")).ends_with("teldrive.exe")),
+            "no point starting teldrive against a closed database"
+        );
+    }
+
+    #[test]
+    fn a_running_portable_service_reuses_open_pg_without_starting_a_second_pg() {
+        let mut f = Fake::new();
+        f.kv = portable_kv();
+        // 服务与库都在跑：升级只该重启 teldrive，绝不起第二个 postgres。
+        f.port_open = true;
+        f.pg_open = true;
+        f.running = true;
+        let (out, rounds) = drive_rounds(&mut f, "update", json!({}));
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        assert!(rounds <= 16, "took {rounds} rounds");
+        assert_eq!(f.pg_starts, 0, "an open database must be reused as is");
+        assert_eq!(f.pg_stops, 0, "and must not be stopped");
+        // 升级前就在跑，收尾不该把它停掉。
+        assert!(
+            !f.states
+                .iter()
+                .any(|s| s.get("step").and_then(|v| v.as_str()) == Some("cleanstop")),
+            "a running service must keep running"
+        );
+    }
+
+    /// 升级成功之后，bin 里的暂存文件与备份必须一起删掉，否则每次升级留 180 MB。
+    #[test]
+    fn a_finished_upgrade_removes_the_staged_exe_and_the_backup() {
+        let mut f = Fake::new();
+        f.port_open = true;
+        let out = drive(&mut f, "update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        // clean 那一轮的 need 里必须出现这两个删除。
+        assert!(
+            f.tags.iter().any(|t| t == "fs.remove/rmstage"),
+            "the staged exe must be removed: {:?}",
+            f.tags
+        );
+        assert!(
+            f.tags.iter().any(|t| t == "fs.remove/rmbak"),
+            "the backup must be removed: {:?}",
+            f.tags
+        );
+        let removes = f.calls.iter().filter(|c| *c == "fs.remove").count();
+        assert!(
+            removes >= 4,
+            "zip, unpack, staged exe and backup must all be removed, saw {removes}"
         );
     }
 }

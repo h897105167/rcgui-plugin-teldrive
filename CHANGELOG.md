@@ -54,11 +54,24 @@
 - `kill_need` 的路径改用 `cfg::ps_quote` 转义（数据目录可以带空格、单引号、`$`），`update.rs` 的 `KILLED`/`SKIP` 契约与「不按历史 pid 猜着杀」的红线不变。
 - `on_proxy_apply` 同步修复同源缺陷：有句柄先 `proc.stop` → `after_stop`，失败自动回退 `stop_teldrive_fallback_need`；无句柄时直接走兜底停服 → `start` → `verify` 重启，端口仍被外部占用时照实报 `proxy.stop_fail`。
 
+**停止态也能升级：便携库临时拉起、收尾必停**
+
+- 修掉「点『停止』后再点『升级 teldrive』必然崩退回滚、面板毫无提示」的根因：「停止」会连便携 PostgreSQL 一起停掉（5432 关闭），而旧 `swapped` 步直接起新版 `teldrive.exe` 做健康检查，新版连不上库就报 `dial tcp 127.0.0.1:5432: connection refused` 立刻退出，于是每次升级都被判失败并自动回滚到 2.0.14。
+- `Plan` 新增 `old_ver` / `pg_open` / `temp_pg_handle` / `temp_pg_left`（都做缺省兼容）：分别记「升级前盘上的真实版本」「升级前便携库端口是否已通」「为健康检查临时拉起的库句柄」「那个库最后有没有停掉」。
+- `src` 步顺带并行探一次便携库端口（`net.port_open`，key `pgport`），`stage` 步记进 `plan.pg_open`：不多占一轮。
+- 便携库没起时，`swapped` 步先把库临时拉起来（`pg_start_need`，key `pgstart`，`keep_on_exit=false`）并用一次有界 PowerShell TCP 轮询等端口（`pg_port_wait_need`，key `pgwait`，最多 15 次 × 500ms，输出 `PG_READY` / `PG_TIMEOUT`），就绪后才起新版 `teldrive.exe`。库起不来或端口等不到就带着 `upd.pg_start_fail` 回滚，绝不把新版起在一个连不上库的环境里陪跑。
+- 收尾绝不泄漏孤儿 `postgres.exe`：升级成功且升级前是停的，同一轮里先停 teldrive（`stopnew`）再停临时库（`stoppg`）；回滚的 `rb_stop`（新进程在跑）与 `rb_copy`（新进程没起来）也同轮带一条停库；停不掉的库把句柄写回 `pgproc`，用户点「停止」还收得掉。升级前服务本来就在跑、却探到库端口不通时，起库与起服务同轮顺序发出，不额外占轮次。
+- 修掉「回滚等于没有反馈」：`finalize_rollback` / `rb_failed` / `started_unknown` 全部补上 `toast: {level:"err", message}`；`values.cur_version` 与 `deployed_version` 回填升级前的真实版本（`old_ver`），`latest_version` 才是新版；`finalize_rollback` 不再把 `kv._state.upd` 清成 `{}`（旧写法让宿主读不到 `trusted`、升级按钮直接置灰），并返回 `enabled:{check_update:true,update:true}`，看清原因后可以立刻重试。
+- 升级成功后 `cleanup_need_with` 同轮追加 `fs.remove` 清掉 `bin\teldrive.new.exe` 与 `bin\teldrive.exe.bak`，不再每升一次级就在 `bin` 里永久留下约 180 MB。
+- `svc.rs` 把 `uses_portable_db` / `pg_port_of` / `pg_start_need` 开放为 `pub(crate)`，并新增 `pg_port_wait_need`；`pg_start_need` 多一个 `key` 参数，部署流程仍用 `pgproc`，升级流程用 `pgstart`，临时库绝不冒充用户自己的库句柄。
+- `upd.external` 补上「若它就是本插件起的，先点一次『停止』再点『升级 teldrive』」；新增中英双语的 `upd.pg_start_fail` / `upd.pg_nohandle` / `upd.pg_stop_restore` / `upd.started_unknown_pg`，zh/en 键与占位符完全一致。
+- 轮次复核（宿主 `method:"request"` 预算 16 轮）：停止态 + 便携库未启 + 成功 14 轮；停止态 + 健康检查失败回滚 14 轮；运行态复用已开的库 13 轮；运行态 + 回滚 15 轮；按 pid 核验停服 + 回滚 16 轮，全部 ≤ 16。
+
 **默认部署版本与工程**
 
 - 新部署的 teldrive 默认版本升到 2.0.19（官方 release 附 `teldrive_checksums.txt`）。
 - `ci.yml` 在打包校验之后新增 `node scripts/check-deploy.mjs`：用 CI 刚编出来的 wasm 真跑一遍 WASI 端到端，并上传 `dist/teldrive-*.zip`。
-- 单元测试 63 条（版本解析、零落盘检查、按 pid 核验停服、pid 保留、检查排序与 HTTP 状态、自动检测与 24h 节流 / 1h 退避，以及停止的：有效句柄、失效句柄回退、句柄报错回退、`proc`/`pgproc` 全 null 兜底、便携库缺句柄补停、只有库句柄时先停 teldrive、外部库不碰、外部占用端口拒绝谎报、已停止态幂等、最坏 6 轮预算），`check-deploy.mjs` 70 条场景（含「按 pid 停服 + 完整回滚」的 16 轮预算用例，与停止/代理重启的 14 条新用例）。
+- 单元测试 69 条（新增 6 条：停止态便携库升级自动临时起停库、健康检查失败回滚同时停库 + err toast + 保留旧版本号与 `upd`、库起不来直接回滚且不起新版、库端口等不到时回滚并停库、运行态复用已开的库不起第二个 postgres、升级成功清掉暂存与备份），`check-deploy.mjs` 76 条场景（新增 6 条：停止态升级成功、停止态回滚、库端口等不到、运行态复用库、临时库停不掉时保留句柄、pid 核验停服 + 临时库 + 回滚的 16 轮预算）。
 
 ## 0.4.2
 
