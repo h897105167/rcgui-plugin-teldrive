@@ -239,7 +239,9 @@ function run(action, opt = {}) {
     }
   };
   for (let round = 1; round <= 16; round++) {
-    const msg = invoke({ action, form, provided, state, lang: 'zh', now: opt.now });
+    // 宿主每次调用都带 now：{unix, unix_ms, local, date, time, tz_offset_min}。
+    const now = opt.now === undefined ? undefined : { unix: opt.now, local: '2023-11-14T22:13:20' };
+    const msg = invoke({ action, form, provided, state, lang: 'zh', now });
     if (msg.need?.length) {
       provided = {};
       state = msg.state;
