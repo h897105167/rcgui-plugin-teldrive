@@ -2397,7 +2397,11 @@ mod tests {
         );
         // 校验文件走 http.text：不再下载到 tmp、也不再读回磁盘。
         assert!(f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
-        assert!(!f.calls.iter().any(|c| c == "fs.read_text"), "{:?}", f.calls);
+        assert!(
+            !f.calls.iter().any(|c| c == "fs.read_text"),
+            "{:?}",
+            f.calls
+        );
         assert_eq!(
             f.calls.iter().filter(|c| *c == "http.download").count(),
             1,
