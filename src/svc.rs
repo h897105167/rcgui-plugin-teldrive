@@ -154,7 +154,9 @@ fn stop_all_script(kv: &Value, p: &Paths, stop_td: bool, stop_pg: bool) -> Strin
     if stop_td {
         let exe = crate::cfg::ps_quote(&p.teldrive_exe());
         let pid = pid_of(kv, "proc").to_string();
-        let part = STOP_TD_SCRIPT.replace("@@TD@@", &exe).replace("@@TPID@@", &pid);
+        let part = STOP_TD_SCRIPT
+            .replace("@@TD@@", &exe)
+            .replace("@@TPID@@", &pid);
         out.push_str(&part);
     }
     if stop_pg {
@@ -1200,10 +1202,7 @@ mod tests {
             !body["status"].as_str().unwrap_or("").is_empty(),
             "必须给出原因"
         );
-        assert!(
-            body.get("toast").is_some(),
-            "必须提示用户手动处理: {body}"
-        );
+        assert!(body.get("toast").is_some(), "必须提示用户手动处理: {body}");
         // 至少重试过一次端口，而且失败态下「停止」还能再点。
         assert!(
             f.calls.iter().filter(|c| *c == "net.port_open").count() >= 2,
@@ -1256,10 +1255,7 @@ mod tests {
         let mut f = running_fake();
         f.stop_ok = false;
         let out = drive(&mut f, "stop", json!({}));
-        assert!(
-            out.get("state").is_none(),
-            "收尾那一轮不该再要能力: {out}"
-        );
+        assert!(out.get("state").is_none(), "收尾那一轮不该再要能力: {out}");
         assert!(f.rounds <= 6, "停止最多 6 轮，实际 {}", f.rounds);
     }
 }
