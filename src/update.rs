@@ -1452,7 +1452,11 @@ fn cleanup_need_with(
     // 升级已经成功，暂存文件与备份就没用了。不删的话每升一次级，bin 目录里
     // 就永久留下约 180 MB。
     if !plan.stage.is_empty() {
-        list.push(need_item("fs.remove", "rmstage", json!({ "path": plan.stage })));
+        list.push(need_item(
+            "fs.remove",
+            "rmstage",
+            json!({ "path": plan.stage }),
+        ));
     }
     if !plan.bak.is_empty() {
         list.push(need_item("fs.remove", "rmbak", json!({ "path": plan.bak })));
@@ -1463,10 +1467,7 @@ fn cleanup_need_with(
 /// 回滚里「停临时库」的结果：句柄有效、宿主回 `stopped:true` 才算停掉了。
 fn pg_stopped(provided: &Value, key: &str) -> bool {
     got_err(provided, key).is_none()
-        && got(provided, key)
-            .get("stopped")
-            .and_then(|v| v.as_bool())
-            == Some(true)
+        && got(provided, key).get("stopped").and_then(|v| v.as_bool()) == Some(true)
 }
 
 /// 回滚时把临时拉起的便携库也停掉，绝不留下孤儿 `postgres.exe`。
