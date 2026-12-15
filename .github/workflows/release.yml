@@ -48,10 +48,14 @@ jobs:
           if cargo_ver != ver:
               errors.append(f"Cargo.toml 的 version 是 {cargo_ver}，config.json 是 {ver}")
 
+          # Cargo 里的包名不一定等于插件 id：本仓库的包叫 `rcgui-plugin-teldrive`，
+          # 插件 id 是 `teldrive`。所以锁文件要按 Cargo.toml 的 package.name 去查，
+          # 拿 id 直接查会永远查不到（0.4.2 首次发版就卡在这里）。
+          crate = tomllib.load(open("Cargo.toml", "rb"))["package"]["name"]
           lock = tomllib.load(open("Cargo.lock", "rb"))
           locked = {p["name"]: p["version"] for p in lock.get("package", [])}
-          if locked.get(pid) != ver:
-              errors.append(f"Cargo.lock 里 {pid} 是 {locked.get(pid)}，config.json 是 {ver}")
+          if locked.get(crate) != ver:
+              errors.append(f"Cargo.lock 里 {crate} 是 {locked.get(crate)}，config.json 是 {ver}")
 
           tag = os.environ.get("TAG", "").lstrip("v")
           if tag and tag != ver:
