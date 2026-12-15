@@ -275,7 +275,11 @@ fn health_probe_need(port: u16) -> Value {
     )
 }
 
-fn start_need(p: &Paths) -> Value {
+/// 升级（以及回滚）重启 teldrive 的 `proc.start`。
+///
+/// `keep` 跟随「随软件启停」：开关开着时新进程也要随 RCGUI 退出被收掉，
+/// 否则升级一次就绕过了用户的设置。
+fn start_need(p: &Paths, keep: bool) -> Value {
     need_item(
         "proc.start",
         "started",
@@ -285,7 +289,7 @@ fn start_need(p: &Paths) -> Value {
             "cwd": p.root,
             "silent": true,
             "log": p.log_file,
-            "keep_on_exit": true,
+            "keep_on_exit": keep,
         }),
     )
 }
@@ -478,6 +482,8 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
     let kv = kv_pick(rq);
     let mut plan = Plan::of(rq.state.get("plan").unwrap_or(&Value::Null));
     let p = paths_of(&kv);
+    // 表单每轮都由宿主原样带进来，所以重启用同一套 keep_on_exit 判定。
+    let keep = !fbool(&rq.form, "follow_app");
 
     match step.as_str() {
         "" => {
@@ -773,7 +779,11 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             }
             plan.stage_sha = exe_sha;
             // 升级前是停的，也先起一次做健康检查，检查完再停回去（见 cleanstop）。
-            need(id, state_at("started", &kv, &plan), vec![start_need(&p)])
+            need(
+                id,
+                state_at("started", &kv, &plan),
+                vec![start_need(&p, keep)],
+            )
         }
         "started" => {
             if let Some(e) = got_err(&rq.provided, "started") {
@@ -915,7 +925,11 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 return rb_failed(id, &plan, "upd.rolled_broken_hash");
             }
             if plan.was_running {
-                need(id, state_at("rb_start", &kv, &plan), vec![start_need(&p)])
+                need(
+                    id,
+                    state_at("rb_start", &kv, &plan),
+                    vec![start_need(&p, keep)],
+                )
             } else {
                 finalize_rollback(id, &kv, &plan, true)
             }
@@ -1110,6 +1124,8 @@ mod tests {
         health_ok: bool,
         copy_fails: Vec<String>,
         calls: Vec<String>,
+        /// 每次 `proc.start` 的完整参数：用来断言 `keep_on_exit` 跟着「随软件启停」走。
+        start_params: Vec<Value>,
         states: Vec<Value>,
     }
 
@@ -1139,6 +1155,7 @@ mod tests {
                 health_ok: true,
                 copy_fails: vec![],
                 calls: vec![],
+                start_params: vec![],
                 states: vec![],
             }
         }
@@ -1217,6 +1234,7 @@ mod tests {
                     }
                 }
                 "proc.start" => {
+                    self.start_params.push(params.clone());
                     if self.start_fails {
                         Fake::err("进程启动后立刻退出（退出码 1）")
                     } else if self.start_nohandle {
@@ -1243,12 +1261,16 @@ mod tests {
 
     /// 走真实的 dispatch，把 need 一个个喂回去，最后返回收尾那一轮的回包。
     fn drive(f: &mut Fake, action: &str) -> Value {
+        drive_with(f, action, json!({}))
+    }
+
+    fn drive_with(f: &mut Fake, action: &str, form: Value) -> Value {
         let mut provided = Map::new();
         let mut state = Value::Null;
         for _ in 0..24 {
             let params = json!({
                 "action": action,
-                "form": {},
+                "form": form,
                 "provided": Value::Object(provided),
                 "state": state,
                 "lang": "zh",
@@ -1742,5 +1764,54 @@ mod tests {
             "nothing may be written while the live process is unattributed"
         );
         assert!(handles_in_ops(&out).is_empty());
+    }
+
+    /// 升级重启（以及回滚重启）都要沿用「随软件启停」：开关开着时不留下活口，
+    /// 否则升级一次就绕过了用户的设置。
+    #[test]
+    fn the_toggle_governs_the_upgrade_and_rollback_restarts() {
+        let mut on = Fake::new();
+        on.port_open = true;
+        drive_with(&mut on, "update", json!({ "follow_app": "true" }));
+        assert!(
+            !on.start_params.is_empty(),
+            "升级要重启服务: {:?}",
+            on.calls
+        );
+        assert!(
+            on.start_params
+                .iter()
+                .all(|p| p.get("keep_on_exit").and_then(|v| v.as_bool()) == Some(false)),
+            "开关开着时升级重启也不能留活口: {:?}",
+            on.start_params
+        );
+
+        let mut off = Fake::new();
+        off.port_open = true;
+        drive_with(&mut off, "update", json!({ "follow_app": "false" }));
+        assert!(
+            off.start_params
+                .iter()
+                .all(|p| p.get("keep_on_exit").and_then(|v| v.as_bool()) == Some(true)),
+            "开关关着时保持原来的行为: {:?}",
+            off.start_params
+        );
+
+        let mut rb = Fake::new();
+        rb.port_open = true;
+        rb.health_ok = false;
+        drive_with(&mut rb, "update", json!({ "follow_app": "true" }));
+        assert!(
+            rb.start_params.len() >= 2,
+            "健康检查失败应回滚并重启旧版本: {:?}",
+            rb.start_params
+        );
+        assert!(
+            rb.start_params
+                .iter()
+                .all(|p| p.get("keep_on_exit").and_then(|v| v.as_bool()) == Some(false)),
+            "回滚重启同样不能留活口: {:?}",
+            rb.start_params
+        );
     }
 }

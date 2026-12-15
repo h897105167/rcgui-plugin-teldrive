@@ -80,6 +80,23 @@ pub fn fstr(form: &Value, key: &str) -> String {
     s(form.get(key)).trim().to_string()
 }
 
+/// 勾选框的值。
+///
+/// 宿主的表单落盘时统一转成字符串（勾上是 `"true"`、取消是 `"false"`，见
+/// `effective_form` / `set_form_field`），但配置文件里手写的值和测试可能给真正的
+/// 布尔或数字，所以这几种都认；缺省、空串、无法识别的值一律按 `false`。
+pub fn fbool(form: &Value, key: &str) -> bool {
+    match form.get(key) {
+        Some(Value::Bool(v)) => *v,
+        Some(Value::Number(n)) => n.as_u64().map(|v| v != 0).unwrap_or(false),
+        Some(Value::String(v)) => matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "true" | "1" | "yes" | "on"
+        ),
+        _ => false,
+    }
+}
+
 pub fn fnum(form: &Value, key: &str, def: u16) -> u16 {
     match form.get(key) {
         Some(Value::Number(n)) => n
@@ -143,4 +160,37 @@ pub fn truncate(text: &str, max: usize) -> String {
     let mut out: String = trimmed.chars().take(max).collect();
     out.push('…');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 宿主的勾选框落盘成字符串，插件必须按同一套语义读；
+    /// 布尔、数字是给手写配置与单测留的兼容路径。
+    #[test]
+    fn fbool_accepts_the_shapes_the_host_can_send() {
+        assert!(fbool(&json!({ "x": "true" }), "x"));
+        assert!(fbool(&json!({ "x": " TRUE " }), "x"));
+        assert!(fbool(&json!({ "x": "1" }), "x"));
+        assert!(fbool(&json!({ "x": true }), "x"));
+        assert!(fbool(&json!({ "x": 1 }), "x"));
+
+        assert!(!fbool(&json!({ "x": "false" }), "x"));
+        assert!(!fbool(&json!({ "x": "" }), "x"));
+        assert!(!fbool(&json!({ "x": "off" }), "x"));
+        assert!(!fbool(&json!({ "x": false }), "x"));
+        assert!(!fbool(&json!({ "x": 0 }), "x"));
+        assert!(!fbool(&json!({}), "x"), "缺键按关闭处理");
+        assert!(!fbool(&Value::Null, "x"));
+    }
+}
+
+/// 兼容不回传 size 和 is_file 的旧宿主。显式标记为空或目录时不能直接运行。
+pub fn file_ready(provided: &Value, key: &str) -> bool {
+    let m = &provided[key];
+    m["exists"] == true
+        && m["is_dir"] != true
+        && m["is_file"] != false
+        && m["size"].as_u64() != Some(0)
 }

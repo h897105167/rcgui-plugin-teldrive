@@ -1,0 +1,560 @@
+// Standalone integration checks. Host capabilities below never access the network,
+// the user's login state, or any real service or executable.
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { WASI } from 'node:wasi';
+import assert from 'node:assert/strict';
+
+const dir = process.argv[2] || '.';
+const config = JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8').replace(/^\uFEFF/, ''));
+const entry = fs.existsSync(path.join(dir, 'main.wasm'))
+  ? path.join(dir, 'main.wasm')
+  : path.join(dir, 'target/wasm32-wasip1/release/main.wasm');
+const mod = new WebAssembly.Module(fs.readFileSync(entry));
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'td-wasi-review-'));
+const input = path.join(sandbox, 'in'),
+  output = path.join(sandbox, 'out');
+process.on('exit', () => {
+  for (const p of [input, output]) if (fs.existsSync(p)) fs.unlinkSync(p);
+  fs.rmdirSync(sandbox);
+});
+function invoke(params, method = 'request') {
+  fs.writeFileSync(input, JSON.stringify({ id: 1, method, params }));
+  const stdin = fs.openSync(input, 'r'),
+    stdout = fs.openSync(output, 'w');
+  try {
+    const wasi = new WASI({
+      version: 'preview1',
+      stdin,
+      stdout,
+      returnOnExit: true,
+      args: ['main.wasm'],
+      env: {},
+      preopens: {},
+    });
+    assert.equal(wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject())), 0);
+  } finally {
+    fs.closeSync(stdin);
+    fs.closeSync(stdout);
+  }
+  const msg = JSON.parse(fs.readFileSync(output, 'utf8'));
+  assert(!msg.error, JSON.stringify(msg.error));
+  return msg;
+}
+const manifest = invoke({}, 'manifest').manifest;
+assert.equal(manifest.version, config.version);
+const controls = config.plugin_setting.controls;
+const key = 'follow_app';
+const setting = controls.find((c) => c.key === key);
+assert.equal(setting?.field, 'bool');
+assert.equal(setting?.default, 'false');
+assert.equal(config.plugin_setting.on_start, 'autostart');
+const defaults = Object.fromEntries(
+  controls.filter((c) => c.kind === 'field' && c.default).map((c) => [c.key, '' + c.default]),
+);
+console.log(
+  'WASM',
+  manifest.version,
+  'setting',
+  setting?.key,
+  setting?.field,
+  'default',
+  setting?.default,
+);
+const d = 'C:\\data',
+  root = d + '\\plugins\\teldrive';
+const sum = '1'.repeat(64),
+  exeSha = '2'.repeat(64),
+  name = 'teldrive-9.9.9-windows-amd64.zip';
+const synthetic = {
+  root,
+  version: '2.1.7',
+  port: 8080,
+  pgport: 5432,
+  mode: 'existing',
+  db_url: 'postgres://example.invalid/test',
+  signing_key: '9'.repeat(64),
+  data_key: Buffer.alloc(32, 3).toString('base64'),
+  api_key: 'test-value',
+  proc: { handle: 'teldrive#1', pid: 9421 },
+};
+function run(action, opt = {}) {
+  const mode = opt.mode ?? 'existing';
+  const form = {
+    ...defaults,
+    root: opt.root ?? root,
+    port: '' + (opt.port ?? 8080),
+    pg_port: '' + (opt.pgport ?? 5432),
+    db_mode: mode,
+    db_url: mode === 'existing' ? synthetic.db_url : '',
+    ...opt.form,
+  };
+  if ('follow' in opt) form[key] = opt.follow;
+  const db =
+    mode === 'existing'
+      ? synthetic.db_url
+      : 'postgres://postgres:postgres' + '@127.0.0.1:' + form.pg_port + '/teldrive?sslmode=disable';
+  const kv = {
+    form: structuredClone(form),
+    ...(!opt.empty
+      ? {
+          _state: {
+            ...structuredClone(synthetic),
+            mode,
+            db_url: db,
+            port: +form.port,
+            pgport: +form.pg_port,
+            ...opt.saved,
+          },
+        }
+      : {}),
+  };
+  const yaml =
+    opt.yaml ??
+    'http:\r\n  address: 127.0.0.1:' +
+      (opt.configPort ?? form.port) +
+      '\r\ndatabase:\r\n  schema: teldrive\r\n  url: "' +
+      db +
+      '"\r\ntelegram:\r\n  backend: remote\r\nsecurity:\r\n  signing-key: "' +
+      synthetic.signing_key +
+      '"\r\n  data-key: "' +
+      synthetic.data_key +
+      '"\r\nlogging:\r\n  log-level: info\r\n';
+  const calls = [],
+    starts = [],
+    live = new Set(opt.owned ? ['teldrive#1'] : []);
+  let state = null,
+    provided = null,
+    retries = 0,
+    pg = !!opt.pg,
+    server = !!opt.open,
+    pgDelay = opt.pgDelay ?? 0;
+  const answer = ({ cap, key: k, params: p }) => {
+    switch (cap) {
+      case 'kv.get_all':
+        return structuredClone(kv);
+      case 'kv.get':
+        return { value: kv[p.key] };
+      case 'env.info':
+        return { data_dir: d, arch: 'x86_64', os: 'windows', elevated: !!opt.elevated };
+      case 'fs.meta': {
+        const present =
+          !(opt.absent ?? []).some((x) => p.path.toLowerCase().endsWith(x.toLowerCase())) && !opt.fresh;
+        if (opt.metaError && p.path.endsWith('teldrive.exe')) return { _error: 'access denied' };
+        const isDir =
+          present &&
+          ((!!opt.directory && p.path.endsWith(opt.directory)) ||
+            /\\(pgdata|pgsql|bin|logs)$/.test(p.path));
+        return {
+          path: p.path,
+          exists: present,
+          is_file: present && !isDir,
+          is_dir: isDir,
+          size: present && !p.path.endsWith(opt.zero || '__') ? 12345 : 0,
+        };
+      }
+      case 'net.port_open':
+        return { open: +p.port === +form.pg_port ? pg && pgDelay-- <= 0 : server };
+      case 'http.download':
+        return { path: p.dest, sha256: sum, bytes: 111 };
+      case 'fs.read_text':
+        return p.path.endsWith('config.yaml') &&
+          (opt.readErr || opt.fresh || opt.absent?.includes('config.yaml'))
+          ? { _error: 'simulated read error' }
+          : { text: p.path.endsWith('config.yaml') ? yaml : sum + '  ' + name + '\n' };
+      case 'fs.sha256':
+        return { sha256: exeSha, size: 9999 };
+      case 'fs.pe_info':
+        return { ok: true, machine: 'amd64', bits: '64', subsystem: 'console' };
+      case 'fs.find':
+        return { found: true, path: p.dir + '\\' + p.name };
+      case 'fs.write_text':
+        return opt.badWrite && p.path.endsWith('config.yaml') ? { _error: 'write failed' } : { ok: true };
+      case 'fs.mkdir':
+      case 'fs.remove':
+      case 'fs.copy':
+      case 'fs.unzip':
+        return { ok: true, files: 1 };
+      case 'proc.run':
+        return {
+          code: opt.rollback && k === 'health' ? 1 : 0,
+          stdout:
+            k === 'health'
+              ? opt.rollback
+                ? 'TIMEOUT'
+                : 'READY 200 ok'
+              : 'hex=' + 'a'.repeat(64) + '\nb64=' + 'b'.repeat(44) + '\n',
+          stderr: '',
+        };
+      case 'proc.start': {
+        starts.push(p);
+        if (p.program.endsWith('postgres.exe')) pg = true;
+        else if (p.program.endsWith('teldrive.exe')) server = true;
+        const handle = 'teldrive#' + (8 + starts.length);
+        live.add(handle);
+        return { pid: 9000 + starts.length, handle };
+      }
+      case 'proc.stop': {
+        const stopped = live.delete(p.handle);
+        if (stopped) server = false;
+        return { stopped };
+      }
+      case 'proc.status':
+        return { running: live.has(p.handle), known: live.has(p.handle), pid: 9421 };
+      case 'http.text':
+        return p.url.includes('api.github.com')
+          ? {
+              status: 200,
+              body: JSON.stringify({
+                tag_name: 'v9.9.9',
+                assets: [{ name }, { name: 'teldrive_checksums.txt' }],
+              }),
+            }
+          : { status: retries++ < (opt.unready || 0) ? 503 : 200, body: 'ok' };
+      default:
+        throw Error('unexpected ' + cap);
+    }
+  };
+  for (let round = 1; round <= 16; round++) {
+    const msg = invoke({ action, form, provided, state, lang: 'zh' });
+    if (msg.need?.length) {
+      provided = {};
+      state = msg.state;
+      for (const item of msg.need) {
+        calls.push(item);
+        provided[item.key || item.cap] = answer(item);
+      }
+      continue;
+    }
+    assert(msg.result, 'empty result at ' + state?.step);
+    for (const op of msg.ops ?? []) if (op.op === 'kv.set') kv[op.key] = op.value;
+    const body = msg.result.body;
+    return {
+      kv,
+      body,
+      calls,
+      starts,
+      round,
+      dl: calls.filter((c) => c.cap === 'http.download').map((c) => path.win32.basename(c.params.dest)),
+      log: calls.map((c) => c.cap + '/' + c.key),
+    };
+  }
+  throw Error('host round limit exceeded, next step ' + state?.step);
+}
+let failures = 0,
+  passed = 0;
+function test(title, action, opt, verify) {
+  let r;
+  try {
+    r = run(action, opt);
+    verify(r);
+    passed++;
+    console.log('PASS', title, r.round + 'r');
+  } catch (e) {
+    failures++;
+    console.log(
+      'FAIL',
+      title,
+      e.message.slice(0, 230),
+      r?.body?.status || '',
+      r?.dl,
+      r?.starts.map((p) => [path.win32.basename(p.program), p.keep_on_exit]),
+    );
+    if (process.env.TRACE) console.log(r?.log?.join(' '));
+  }
+}
+function safe(r) {
+  const writes = r.calls.filter(
+    (c) =>
+      ['http.download', 'fs.unzip', 'fs.copy', 'fs.write_text', 'fs.remove', 'proc.stop'].includes(
+        c.cap,
+      ) ||
+      (c.cap === 'proc.run' &&
+        /secrets.ps1|pg.ps1|tar.exe|taskkill|initdb/i.test(JSON.stringify(c.params))),
+  );
+  assert.equal(writes.length, 0, 'unexpected ' + writes.map((n) => n.cap + '/' + n.key));
+  for (const k of ['version', 'signing_key', 'data_key', 'api_key'])
+    assert.equal(r.kv._state[k], synthetic[k], k);
+}
+function started(r, keep, n = 1) {
+  assert.equal(r.starts.length, n, 'startup count');
+  assert(r.starts.at(-1).program.endsWith('\\bin\\teldrive.exe'));
+  assert.equal(r.starts.at(-1).keep_on_exit, keep, 'keep_on_exit');
+  assert.notEqual(r.body.lamp, 'err', r.body.status);
+}
+function idle(r) {
+  assert(
+    !r.calls.some((c) => ['proc.start', 'proc.stop', 'http.download', 'fs.write_text'].includes(c.cap)),
+  );
+  assert.notEqual(r.body.lamp, 'err', r.body.status);
+}
+test('existing + stopped', 'deploy', {}, (r) => {
+  safe(r);
+  started(r, true);
+});
+test('existing + running', 'deploy', { open: true }, (r) => {
+  safe(r);
+  idle(r);
+});
+test('cached portable database', 'deploy', { mode: 'portable', follow: 'true' }, (r) => {
+  safe(r);
+  started(r, false, 2);
+});
+test(
+  'custom path/port + saved database',
+  'deploy',
+  { root: 'D:\\本地 安装', port: 9191, saved: { root: 'D:\\本地 安装' }, form: { db_url: '' } },
+  (r) => {
+    safe(r);
+    started(r, true);
+    assert(r.starts[0].args.includes('D:\\本地 安装\\config.yaml'));
+    assert(r.calls.some((c) => c.params.url?.includes(':9191/health/')));
+  },
+);
+test(
+  'only exe present',
+  'deploy',
+  { empty: true, absent: ['config.yaml', 'rclone.exe', 'PG_VERSION', 'postgres.exe', 'initdb.exe'] },
+  (r) => {
+    assert(!r.dl.includes('teldrive.zip'));
+    assert(!r.calls.some((c) => c.params.to?.endsWith('\\teldrive.exe')));
+    started(r, true);
+  },
+);
+test('clean install', 'deploy', { empty: true, fresh: true, follow: 'true' }, (r) => {
+  assert.deepEqual(r.dl.sort(), ['rclone.zip', 'teldrive.zip']);
+  started(r, false);
+});
+test(
+  'clean portable + retries',
+  'deploy',
+  { empty: true, fresh: true, mode: 'portable', unready: 3 },
+  (r) => {
+    assert.equal(r.dl.length, 3);
+    assert.equal(r.calls.filter((c) => c.key === 'secret').length, 1);
+    started(r, true, 2);
+  },
+);
+test(
+  'cold install with maximum retries',
+  'deploy',
+  { mode: 'portable', fresh: true, empty: true, pgDelay: 3, unready: 3, follow: 'true' },
+  (r) => {
+    started(r, false, 2);
+    assert(r.starts.every((p) => !p.keep_on_exit));
+    assert(r.round <= 16);
+  },
+);
+test('autostart omitted', 'autostart', {}, idle);
+test('autostart disabled', 'autostart', { follow: 'false' }, idle);
+test('autostart enabled', 'autostart', { follow: 'true' }, (r) => {
+  safe(r);
+  started(r, false);
+});
+test('autostart + running', 'autostart', { follow: 'true', open: true }, (r) => {
+  safe(r);
+  idle(r);
+});
+test('autostart before install', 'autostart', { follow: 'true', empty: true, fresh: true }, idle);
+test('autostart missing config', 'autostart', { follow: 'true', absent: ['config.yaml'] }, (r) => {
+  safe(r);
+  idle(r);
+});
+test('refresh is read-only', 'state', { follow: 'true' }, (r) => {
+  safe(r);
+  idle(r);
+});
+test('manual enabled', 'start', { follow: 'true' }, (r) => started(r, false));
+test('manual disabled', 'start', { follow: 'false' }, (r) => started(r, true));
+test('upgrade restart', 'update', { follow: 'true', owned: true, open: true }, (r) => started(r, false));
+test('upgrade rollback', 'update', { follow: 'true', owned: true, open: true, rollback: true }, (r) => {
+  assert.equal(r.starts.length, 2);
+  assert(r.starts.every((p) => p.keep_on_exit === false));
+});
+test(
+  'proxy change restart',
+  'proxy_apply',
+  { follow: 'true', owned: true, open: true, form: { proxy: 'socks5://127.0.0.1:1080' } },
+  (r) => started(r, false),
+);
+test('only rclone missing', 'deploy', { absent: ['rclone.exe'] }, (r) => {
+  assert.deepEqual(r.dl, ['rclone.zip']);
+  assert(!r.calls.some((c) => c.params.to?.endsWith('\\teldrive.exe')));
+  started(r, true);
+});
+test('only teldrive missing', 'deploy', { absent: ['teldrive.exe'] }, (r) => {
+  assert.deepEqual(r.dl, ['teldrive.zip']);
+  started(r, true);
+});
+test('root-level binaries', 'deploy', { absent: ['bin\\teldrive.exe', 'bin\\rclone.exe'] }, (r) => {
+  assert.equal(r.dl.length, 0);
+  assert(r.calls.some((c) => c.cap === 'fs.copy' && c.params.from === root + '\\teldrive.exe'));
+  started(r, true);
+});
+test('existing config without saved state', 'deploy', { empty: true }, (r) => {
+  assert.equal(r.dl.length, 0);
+  assert(!r.calls.some((c) => c.cap === 'fs.write_text' && c.params.path.endsWith('config.yaml')));
+  started(r, true);
+});
+test('directory named teldrive.exe', 'deploy', { directory: 'teldrive.exe' }, (r) =>
+  assert(r.dl.includes('teldrive.zip') || r.body.lamp === 'err'),
+);
+test('zero-length executable', 'deploy', { zero: 'teldrive.exe' }, (r) =>
+  assert(r.dl.includes('teldrive.zip') || r.body.lamp === 'err'),
+);
+test('do not replace unreadable config', 'deploy', { readErr: true }, (r) =>
+  assert(!r.calls.some((c) => c.cap === 'fs.write_text' && c.params.path.endsWith('config.yaml'))),
+);
+test(
+  'non-default deployment ports',
+  'deploy',
+  { mode: 'portable', empty: true, fresh: true, port: 9012, pgport: 6543, pgDelay: 1, unready: 3 },
+  (r) => {
+    started(r, true, 2);
+    assert(r.starts[0].args.includes('6543'));
+    assert.equal(r.kv._state.port, 9012);
+    assert.equal(r.kv._state.pgport, 6543);
+    assert(r.calls.some((c) => c.params.url?.includes(':9012/health/')));
+  },
+);
+test(
+  'autostart after portable recovery',
+  'autostart',
+  { mode: 'portable', pgDelay: 1, follow: 'true' },
+  (r) => {
+    safe(r);
+    started(r, false, 2);
+    assert(r.starts.every((p) => p.keep_on_exit === false));
+    assert(r.calls.filter((c) => c.cap === 'net.port_open' && c.params.port === 5432).length >= 3);
+  },
+);
+test('autostart with external PG', 'autostart', { mode: 'portable', pg: true, follow: 'true' }, (r) => {
+  safe(r);
+  started(r, false, 1);
+});
+test(
+  'disabled despite earlier enabled state',
+  'autostart',
+  { follow: 'false', saved: { follow_app: true } },
+  idle,
+);
+test('config changed reuses keys', 'deploy', { configPort: 7331, port: 8444 }, (r) => {
+  const w = r.calls.find((c) => c.cap === 'fs.write_text' && c.params.path.endsWith('config.yaml'));
+  assert(w);
+  assert(w.params.text.includes(synthetic.signing_key));
+  assert(w.params.text.includes(synthetic.data_key));
+  assert(w.params.text.includes(':8444'));
+  assert(!r.dl.length);
+  started(r, true);
+});
+test(
+  'failed config write blocks launch',
+  'deploy',
+  { mode: 'portable', fresh: true, empty: true, badWrite: true },
+  (r) => {
+    assert.equal(r.starts.length, 0);
+    assert.equal(r.body.lamp, 'err');
+  },
+);
+test('shutdown with no state', 'shutdown', { empty: true, fresh: true }, idle);
+test('lost config reuses saved keys', 'deploy', { absent: ['config.yaml'] }, (r) => {
+  const w = r.calls.find((c) => c.cap === 'fs.write_text' && c.params.path.endsWith('config.yaml'));
+  assert(w);
+  assert(w.params.text.includes(synthetic.signing_key));
+  assert(w.params.text.includes(synthetic.data_key));
+  started(r, true);
+});
+test('fail closed on metadata error', 'deploy', { metaError: true }, (r) => {
+  safe(r);
+  assert.equal(r.body.lamp, 'err');
+  assert.equal(r.starts.length, 0);
+});
+test(
+  'missing keys and existing portable data',
+  'deploy',
+  { mode: 'portable', empty: true, absent: ['config.yaml'] },
+  (r) => {
+    assert.equal(r.body.lamp, 'err');
+    assert.equal(r.starts.length, 0);
+    assert(!r.calls.some((c) => c.cap === 'fs.write_text'));
+  },
+);
+test(
+  'stop before modifying live instance',
+  'deploy',
+  { open: true, configPort: 7070, port: 8181 },
+  (r) => {
+    safe(r);
+    assert.equal(r.starts.length, 0);
+    assert.notEqual(r.body.lamp, 'ok');
+  },
+);
+test(
+  'startup PG timeout retains handle',
+  'autostart',
+  { mode: 'portable', pgDelay: 100, follow: 'true' },
+  (r) => {
+    assert.equal(r.starts.length, 1);
+    assert(r.kv._state.pgproc?.handle);
+    assert.notEqual(r.body.lamp, 'ok');
+  },
+);
+test(
+  'already running despite no tracked handle',
+  'deploy',
+  { open: true, saved: { proc: null } },
+  (r) => {
+    safe(r);
+    idle(r);
+    assert(!r.kv._state.proc);
+  },
+);
+test(
+  'missing portable package only',
+  'deploy',
+  { mode: 'portable', absent: ['postgres.exe', 'initdb.exe'] },
+  (r) => {
+    assert.deepEqual(r.dl, ['pg.jar']);
+    assert(!r.calls.some((c) => c.key === 'w_pg'));
+    started(r, true, 2);
+  },
+);
+test(
+  'preserve active PG on deploy',
+  'deploy',
+  { mode: 'portable', pg: true, follow: 'true', saved: { pgproc: { handle: 'prior' } } },
+  (r) => {
+    safe(r);
+    started(r, false, 1);
+    assert.equal(r.kv._state.pgproc.handle, 'prior');
+  },
+);
+test(
+  'custom config without saved secrets is kept',
+  'deploy',
+  { yaml: 'http:\n  address: 127.0.0.1:8080\n# hand-edited configuration\n' },
+  (r) => {
+    safe(r);
+    assert.equal(r.body.lamp, 'err');
+    assert.equal(r.starts.length, 0);
+  },
+);
+test('check enabled after native bool', 'autostart', { follow: true }, (r) => {
+  safe(r);
+  started(r, false);
+});
+test(
+  'stale state cannot override checkbox',
+  'start',
+  { follow: 'true', saved: { follow_app: false } },
+  (r) => started(r, false),
+);
+test('inspect directory without starting service', 'state', { follow: 'true', mode: 'portable' }, (r) => {
+  idle(r);
+  safe(r);
+  assert(r.body.enabled.start);
+  assert(!r.body.enabled.stop);
+});
+console.log({ passed, failures });
+process.exitCode = failures ? 1 : 0;

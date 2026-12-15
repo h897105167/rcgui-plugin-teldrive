@@ -84,6 +84,11 @@ pub(crate) fn dispatch(id: u64, p: &Value) -> Value {
         // 部署与本地进程
         "deploy" => deploy::on_deploy(id, &rq),
         "start" => svc::on_start(id, &rq),
+        // RCGUI 启动时按 plugin_setting.on_start 调用：自己判断开关与部署状态，
+        // 该静默就静默，不该在这里替它兜底。
+        "autostart" => svc::on_autostart(id, &rq),
+        // 禁用或卸载时宿主随后统一清理本插件登记的子进程，不按历史 PID 操作。
+        "shutdown" => proto::done(id, json!({})),
         "stop" => svc::on_stop(id, &rq),
         "open_dir" => svc::on_open_dir(id, &rq),
 

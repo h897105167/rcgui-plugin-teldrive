@@ -1,21 +1,5 @@
-// 一键部署的状态机。
-//
-// 一次调用最多 16 轮 need↔provided，而下载解包、初始化数据库、启动服务、等健康检查
-// 加起来步数不少，所以每一步只问一批能并行的能力：
-//
-//   ""      环境信息 + 数据库端口探测 + docker 是否存在   → 决定 db_mode
-//   prep    建目录、写两个 .ps1、并发下载 teldrive/rclone/pg
-//   dl      解包这三个下载
-//   untar   便携数据库多一层：下载的是 jar，里面的 .txz 还得用 tar 再解一次
-//   unzip   找两个 exe，同时跑 secrets.ps1
-//   find    把 exe 复制进 bin、跑 pg.ps1（或 docker run）
-//   secret  解析密钥，写 config.yaml
-//   cfg     检查写盘结果，启动 teldrive
-//   run     等 /health/ready
-//   health  （最多重试 3 次）
-//   final   合并写 kv._state
-//
-// 「检查再决定」一律放到下一轮，因为同一轮里拿不到自己刚发出的 need 的结果。
+// 一键部署分批处理探测、补齐文件、启动和健康检查。完整本地安装跳过文件操作。
+// 每次调用最多 16 轮，只有上轮申请的能力会出现在 provided。
 
 use crate::cfg;
 use crate::i18n::{f, t};
@@ -42,43 +26,6 @@ const MAX_TELDRIVE_ZIP: u64 = 100 * 1024 * 1024;
 const MAX_RCLONE_ZIP: u64 = 120 * 1024 * 1024;
 const MAX_PG_ZIP: u64 = 40 * 1024 * 1024;
 
-/// 解包完之后的下一步：找两个 exe，顺带把 secrets.ps1 跑掉
-/// （它只读系统随机源生成两把密钥，不依赖任何解包结果）。
-fn find_list(p: &Paths) -> Vec<Value> {
-    vec![
-        need_item(
-            "fs.find",
-            "f1",
-            json!({
-                "dir": format!("{}\\teldrive", p.tmp),
-                "name": "teldrive.exe",
-                "max_depth": 6
-            }),
-        ),
-        need_item(
-            "fs.find",
-            "f2",
-            json!({
-                "dir": format!("{}\\rclone", p.tmp),
-                "name": "rclone.exe",
-                "max_depth": 6
-            }),
-        ),
-        need_item(
-            "proc.run",
-            "secret",
-            json!({
-                "program": "powershell.exe",
-                "args": [
-                    "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                    "-File", p.secrets_script()
-                ],
-                "timeout_ms": 60000
-            }),
-        ),
-    ]
-}
-
 /// 起 teldrive 本体：端口已经通了之后的一步。
 fn run_need(id: u64, st: Value, p: &Paths) -> Value {
     let st = keep(st, "step", json!("run"));
@@ -93,8 +40,7 @@ fn run_need(id: u64, st: Value, p: &Paths) -> Value {
             // 同时必须给 log，否则 teldrive 的输出会被丢掉。
             "silent": true,
             "log": p.log_file,
-            // 部署完就把服务交给用户：退出 RCGUI 不该把刚起好的服务带走。
-            "keep_on_exit": true
+            "keep_on_exit": st["keep_on_exit"]
         }),
     )];
     need(id, st, list)
@@ -108,561 +54,574 @@ fn is_open(provided: &Value, key: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// 部署完成后的面板：进度条收尾、按钮恢复、把最终状态写进 kv。
-///
-/// `pgproc` 是便携数据库进程的句柄（外部数据库时为 null）：停库要用它，
-/// 所以要跟着 teldrive 的句柄一起留在 kv 里。
-fn finish(
-    id: u64,
-    kv: &Value,
-    root: &str,
-    port: u16,
-    pgport: u16,
-    mode: &str,
-    db_url: &str,
-    proxy: &str,
-    secret: &(String, String),
-    proc: &Value,
-    pgproc: &Value,
-) -> Value {
-    let ops = vec![state_op(kv, |st| {
-        st.insert("root".into(), json!(root));
-        st.insert("port".into(), json!(port));
-        // 端口要留着：起服务时要按它探库、停服务时要按它提示。
-        st.insert("pgport".into(), json!(pgport));
-        st.insert("mode".into(), json!(mode));
-        st.insert("db_url".into(), json!(db_url));
-        // 存下来是为了下次打开面板时「代理地址」能填回上次用的值。
-        st.insert("proxy".into(), json!(proxy));
-        st.insert("signing_key".into(), json!(secret.0));
-        st.insert("data_key".into(), json!(secret.1));
-        st.insert("proc".into(), proc.clone());
-        st.insert("pgproc".into(), pgproc.clone());
-        st.insert("version".into(), json!(TELDRIVE_VER));
-    })];
+/// 只在健康检查通过后合并写入，保留登录、频道和维护状态。
+fn finish(id: u64, state: &Value, degraded: Option<&str>) -> Value {
+    let op = state_op(&state["kv"], |out| {
+        for key in [
+            "root", "port", "pgport", "mode", "db_url", "proxy", "proc", "pgproc", "version",
+        ] {
+            out.insert(key.into(), state[key].clone());
+        }
+        out.insert("signing_key".into(), state["hex"].clone());
+        out.insert("data_key".into(), state["b64"].clone());
+    });
+    let (lamp, level, msg) = if let Some(reason) = degraded {
+        (
+            "warn",
+            "warn",
+            f(&t("deploy.health_degraded"), &[&truncate(reason, 120)]),
+        )
+    } else if state["running"] == true {
+        ("ok", "info", t("deploy.running"))
+    } else if state["td"] == false {
+        ("ok", "info", t("deploy.reused"))
+    } else {
+        ("ok", "info", t("deploy.done"))
+    };
     done_ops(
         id,
-        ops,
-        json!({
-            "status": t("deploy.done"),
-            "lamp": "ok",
-            "progress": 100,
-            "enabled": { "deploy": true, "start": false, "stop": true },
-            "toast": { "level": "info", "message": t("deploy.done") },
-        }),
+        vec![op],
+        json!({"status":msg,"lamp":lamp,"progress":100,
+      "enabled":{"deploy":true,"start":false,"stop":true},"toast":{"level":level,"message":msg}}),
+    )
+}
+
+// 同一轮的结果只能在下一轮读取。所有需要文件的步骤均由探测结果决定。
+fn probe(id: u64, rq: &Rq) -> Value {
+    let env = got(&rq.provided, "env");
+    let kv = got(&rq.provided, "kv");
+    for key in ["env", "kv"] {
+        if let Some(e) = got_err(&rq.provided, key) {
+            return fail(id, &e);
+        }
+    }
+    let saved = kv_state(&kv);
+    let mut root = fstr(&rq.form, "root");
+    if root.is_empty() {
+        root = s(saved.get("root"));
+    }
+    let p = Paths::resolve(&s(env.get("data_dir")), &root);
+    let same = p
+        .root
+        .eq_ignore_ascii_case(&s(saved.get("root")).replace('/', "\\"));
+    let port = fnum(&rq.form, "port", 8080);
+    let pgport = fnum(&rq.form, "pg_port", 5432);
+    let mut list = Vec::new();
+    for (key, path) in [
+        ("td", p.teldrive_exe()),
+        ("rc", p.rclone_exe()),
+        ("yaml", p.cfg.clone()),
+        ("td_root", format!("{}\\teldrive.exe", p.root)),
+        ("rc_root", format!("{}\\rclone.exe", p.root)),
+        ("pg", p.pg_exe()),
+        ("initdb", format!("{}\\initdb.exe", p.pg_bin())),
+        ("data", format!("{}\\PG_VERSION", p.pgdata)),
+    ] {
+        list.push(need_item("fs.meta", key, json!({"path":path})));
+    }
+    list.push(need_item(
+        "fs.read_text",
+        "config",
+        json!({"path":p.cfg,"max_bytes":1048576}),
+    ));
+    list.push(need_item(
+        "net.port_open",
+        "web",
+        json!({"port":port,"timeout_ms":600}),
+    ));
+    list.push(need_item(
+        "net.port_open",
+        "db",
+        json!({"port":pgport,"timeout_ms":600}),
+    ));
+    let old_port = fnum(&kv["_state"], "port", port);
+    if same && old_port != port {
+        list.push(need_item(
+            "net.port_open",
+            "old_web",
+            json!({"port":old_port,"timeout_ms":600}),
+        ));
+    }
+    let elevated = env["elevated"] == true;
+    let mode = fstr(&rq.form, "db_mode");
+    if mode == "docker" || (mode == "auto" && elevated) {
+        list.push(need_item(
+            "proc.run",
+            "docker",
+            json!({"program":"docker.exe","args":["--version"],"timeout_ms":15000}),
+        ));
+    }
+    let st = json!({
+        "step":"plan", "root":p.root, "port":port, "pgport":pgport,
+        "same":same, "kv":kv, "elevated":elevated,
+        "keep_on_exit":!fbool(&rq.form,"follow_app")
+    });
+    need(id, st, list)
+}
+
+fn plan(id: u64, rq: &Rq) -> Value {
+    let m = &rq.provided;
+    let mut st = rq.state.clone();
+    let p = Paths::new(&state_s(&st, "root"));
+    let port = fnum(&st, "port", 8080);
+    let pgport = fnum(&st, "pgport", 5432);
+    let prev = if st["same"] == true {
+        st["kv"]["_state"].clone()
+    } else {
+        Value::Null
+    };
+    for key in [
+        "td", "rc", "yaml", "td_root", "rc_root", "pg", "initdb", "data", "web", "db", "old_web",
+    ] {
+        if let Some(e) = got_err(m, key) {
+            return fail(id, &e);
+        }
+    }
+    let has_config = m["yaml"]["exists"] == true;
+    let raw = if has_config {
+        s(m["config"].get("text"))
+    } else {
+        String::new()
+    };
+    if has_config
+        && (!file_ready(m, "yaml")
+            || raw.trim().is_empty()
+            || got_err(m, "config").is_some()
+            || m["config"]["size"].as_u64().is_some_and(|n| n > 1_048_576))
+    {
+        return fail(id, &t("deploy.unreadable"));
+    }
+    let facts = cfg::parse_config_yaml(&raw);
+    let db_open = is_open(m, "db");
+    let elevated = st["elevated"] == true;
+    let docker = m["docker"]["code"] == 0;
+    let selected = fstr(&rq.form, "db_mode");
+    let old_mode = s(prev.get("mode"));
+    let mode = match selected.as_str() {
+        "portable" | "existing" | "docker" => selected.as_str(),
+        _ if matches!(old_mode.as_str(), "portable" | "existing" | "docker") => old_mode.as_str(),
+        _ if elevated && db_open => "existing",
+        _ if elevated && docker => "docker",
+        _ => "portable",
+    };
+    let portable = mode == "portable";
+    let db_url = if mode == "existing" {
+        let url = fstr(&rq.form, "db_url");
+        if !url.is_empty() {
+            url
+        } else if has_config && !facts.db_url.is_empty() {
+            facts.db_url.clone()
+        } else if old_mode == "existing" {
+            s(prev.get("db_url"))
+        } else {
+            String::new()
+        }
+    } else {
+        cfg::pg_url(pgport, "postgres", "postgres", "teldrive")
+    };
+    if db_url.is_empty() {
+        return fail(id, &t("deploy.need_db_url"));
+    }
+    let proxy = fstr(&rq.form, "proxy");
+    // 不把手写、残缺或无法识别的配置当作一次全新安装，避免覆盖仍在使用的密钥。
+    if has_config
+        && (facts.address.is_empty()
+            || facts.db_url.is_empty()
+            || facts.signing_key.is_empty()
+            || facts.data_key.is_empty())
+    {
+        return fail(id, &t("deploy.unreadable"));
+    }
+    let unchanged = has_config && cfg::config_matches(&facts, port, &db_url, &proxy);
+    let running = is_open(m, "web");
+    if is_open(m, "old_web") || (running && (!unchanged || !file_ready(m, "td"))) {
+        return fail(id, &t("deploy.stop_first"));
+    }
+    if portable && elevated && !db_open && !running {
+        return fail(id, &t("deploy.elevated"));
+    }
+    if mode == "docker" && !docker && !db_open && !running {
+        return fail(id, &t("deploy.docker_missing"));
+    }
+    let have_data = file_ready(m, "data");
+    let td = !file_ready(m, "td") && !file_ready(m, "td_root");
+    let rc = !file_ready(m, "rc") && !file_ready(m, "rc_root");
+    let pg = portable
+        && !db_open
+        && !running
+        && (!file_ready(m, "pg") || (!have_data && !file_ready(m, "initdb")));
+    let init = portable && !db_open && !running && !have_data;
+    let mut hex = facts.signing_key;
+    let mut b64 = facts.data_key;
+    if hex.is_empty() {
+        hex = s(prev.get("signing_key"));
+    }
+    if b64.is_empty() {
+        b64 = s(prev.get("data_key"));
+    }
+    let generate = hex.is_empty() && b64.is_empty();
+    if (generate && (has_config || have_data)) || (!generate && (hex.len() < 32 || b64.is_empty()))
+    {
+        return fail(id, &t("deploy.preserve_keys"));
+    }
+    st["mode"] = json!(mode);
+    st["db_url"] = json!(db_url);
+    st["proxy"] = json!(proxy);
+    st["hex"] = json!(hex);
+    st["b64"] = json!(b64);
+    st["td"] = json!(td);
+    st["rc"] = json!(rc);
+    st["pg"] = json!(pg);
+    st["init"] = json!(init);
+    st["generate"] = json!(generate);
+    st["write_config"] = json!(!unchanged);
+    st["running"] = json!(running);
+    st["db_open"] = json!(db_open);
+    st["version"] = if !td && !s(prev.get("version")).is_empty() {
+        prev["version"].clone()
+    } else {
+        json!(TELDRIVE_VER)
+    };
+    if running {
+        st["proc"] = prev["proc"].clone();
+    }
+    if portable && db_open && old_mode == "portable" && prev["pgport"] == pgport {
+        st["pgproc"] = prev["pgproc"].clone();
+    }
+    let mut tasks = Vec::new();
+    if pg || generate || init || !file_ready(m, "td") || !file_ready(m, "rc") {
+        for (key, dir) in [
+            ("root", &p.root),
+            ("bin", &p.bin),
+            ("tmp", &p.tmp),
+            ("scripts", &p.scripts),
+            ("logs", &p.logs),
+        ] {
+            tasks.push(need_item("fs.mkdir", key, json!({"path":dir})));
+        }
+    }
+    if pg {
+        tasks.push(need_item(
+            "fs.mkdir",
+            "mk_pg",
+            json!({"path":format!("{}\\pgsql",p.pg)}),
+        ));
+    }
+    for (missing, key, name, url, limit) in [
+        (td, "dl1", "teldrive.zip", TELDRIVE_URL, MAX_TELDRIVE_ZIP),
+        (rc, "dl2", "rclone.zip", RCLONE_URL, MAX_RCLONE_ZIP),
+        (pg, "dl3", "pg.jar", PG_URL, MAX_PG_ZIP),
+    ] {
+        if missing {
+            tasks.push(need_item(
+                "http.download",
+                key,
+                json!({"url":url,"dest":format!("{}\\{}",p.tmp,name),"max_bytes":limit}),
+            ));
+        }
+    }
+    for (moved, key, name, to) in [
+        (
+            !td && !file_ready(m, "td"),
+            "c1",
+            "teldrive.exe",
+            p.teldrive_exe(),
+        ),
+        (
+            !rc && !file_ready(m, "rc"),
+            "c2",
+            "rclone.exe",
+            p.rclone_exe(),
+        ),
+    ] {
+        if moved {
+            tasks.push(need_item(
+                "fs.copy",
+                key,
+                json!({"from":format!("{}\\{}",p.root,name),"to":to}),
+            ));
+        }
+    }
+    if generate {
+        tasks.push(need_item(
+            "fs.write_text",
+            "w_secrets",
+            json!({"path":p.secrets_script(),"text":cfg::secrets_script()}),
+        ));
+    }
+    if init {
+        tasks.push(need_item(
+            "fs.write_text",
+            "w_pg",
+            json!({"path":p.pg_script(),"text":cfg::pg_script(&p.pg_bin(),&p.pgdata)}),
+        ));
+    }
+    if tasks.is_empty() {
+        return place(id, st, &Value::Null);
+    }
+    need(id, keep(st, "step", json!("dl")), tasks)
+}
+
+fn unpack(id: u64, st: Value) -> Value {
+    let p = Paths::new(&state_s(&st, "root"));
+    let mut tasks = Vec::new();
+    for (component, key, file, to) in [
+        ("td", "u1", "teldrive.zip", format!("{}\\teldrive", p.tmp)),
+        ("rc", "u2", "rclone.zip", format!("{}\\rclone", p.tmp)),
+        ("pg", "u3", "pg.jar", p.pg.clone()),
+    ] {
+        if st[component] == true {
+            tasks.push(need_item(
+                "fs.unzip",
+                key,
+                json!({"zip":format!("{}\\{}",p.tmp,file),"dest":to}),
+            ));
+        }
+    }
+    if tasks.is_empty() {
+        return prepare(id, st);
+    }
+    need(id, keep(st, "step", json!("unzip")), tasks)
+}
+
+fn prepare(id: u64, st: Value) -> Value {
+    let p = Paths::new(&state_s(&st, "root"));
+    let mut tasks = vec![];
+    if st["pg"] == true {
+        tasks.push(need_item(
+            "proc.run",
+            "pgx",
+            json!({
+                "program":"tar.exe",
+                "args":["-xf",format!("{}\\{}",p.pg,PG_TXZ),"-C",format!("{}\\pgsql",p.pg)],
+                "timeout_ms":300000
+            }),
+        ));
+    }
+    for (component, key, name) in [("td", "f1", "teldrive"), ("rc", "f2", "rclone")] {
+        if st[component] == true {
+            tasks.push(need_item(
+                "fs.find",
+                key,
+                json!({
+                    "dir":format!("{}\\{}",p.tmp,name), "name":format!("{}.exe",name), "max_depth":6
+                }),
+            ));
+        }
+    }
+    if st["generate"] == true {
+        tasks.push(script_need("secret", p.secrets_script()));
+    }
+    if tasks.is_empty() {
+        return place(id, st, &Value::Null);
+    }
+    need(id, keep(st, "step", json!("place")), tasks)
+}
+
+fn script_need(key: &str, file: String) -> Value {
+    need_item(
+        "proc.run",
+        key,
+        json!({"program":"powershell.exe","args":["-NoProfile","-NonInteractive","-ExecutionPolicy","Bypass","-File",file],"timeout_ms":600000}),
+    )
+}
+
+fn place(id: u64, mut st: Value, provided: &Value) -> Value {
+    let p = Paths::new(&state_s(&st, "root"));
+    let mut tasks = Vec::new();
+    if st["pg"] == true && provided["pgx"]["code"] != 0 {
+        return fail(
+            id,
+            &f(
+                &t("deploy.untar_fail"),
+                &[&s(provided["pgx"].get("stderr"))],
+            ),
+        );
+    }
+    for (component, key, copy, to) in [
+        ("td", "f1", "c1", p.teldrive_exe()),
+        ("rc", "f2", "c2", p.rclone_exe()),
+    ] {
+        if st[component] == true {
+            let from = s(provided[key].get("path"));
+            if from.is_empty() {
+                return fail(id, &format!("{} {}", t("deploy.step.find"), to));
+            }
+            tasks.push(need_item("fs.copy", copy, json!({"from":from,"to":to})));
+        }
+    }
+    if st["generate"] == true {
+        let out = s(provided["secret"].get("stdout"));
+        for line in out.lines() {
+            if let Some((k, v)) = line.trim().split_once('=') {
+                if matches!(k, "hex" | "b64") {
+                    st[k] = json!(v.trim());
+                }
+            }
+        }
+        if state_s(&st, "hex").len() < 32 || state_s(&st, "b64").is_empty() {
+            return fail(id, &t("deploy.step.secret"));
+        }
+    }
+    if st["init"] == true {
+        tasks.push(script_need("pg", p.pg_script()));
+    }
+    if st["mode"] == "docker" && st["db_open"] != true && st["running"] != true {
+        tasks.push(need_item("proc.run","pg",json!({
+            "program":"docker.exe",
+            "args":["run","-d","--name","teldrive-pg","-e","POSTGRES_PASSWORD=postgres","-e",
+                "POSTGRES_DB=teldrive","-p",format!("127.0.0.1:{}:5432",fnum(&st,"pgport",5432)),"postgres:17-alpine"],
+            "timeout_ms":180000
+        })));
+    }
+    if st["write_config"] == true {
+        let text = cfg::config_yaml(
+            fnum(&st, "port", 8080),
+            &state_s(&st, "db_url"),
+            &state_s(&st, "hex"),
+            &state_s(&st, "b64"),
+            &state_s(&st, "proxy"),
+        );
+        tasks.push(need_item(
+            "fs.write_text",
+            "w_cfg",
+            json!({"path":p.cfg,"text":text}),
+        ));
+    }
+    if tasks.is_empty() {
+        return launch(id, st);
+    }
+    need(id, keep(st, "step", json!("placed")), tasks)
+}
+
+fn launch(id: u64, st: Value) -> Value {
+    let p = Paths::new(&state_s(&st, "root"));
+    if st["running"] == true {
+        let url = format!("http://127.0.0.1:{}/health/ready", fnum(&st, "port", 8080));
+        return need(
+            id,
+            keep(st, "step", json!("health")),
+            vec![need_item(
+                "http.text",
+                "health",
+                json!({"url":url,"timeout_ms":8000}),
+            )],
+        );
+    }
+    if st["mode"] != "portable" || st["db_open"] == true {
+        return run_need(id, st, &p);
+    }
+    let port = fnum(&st, "pgport", 5432);
+    let pg = need_item(
+        "proc.start",
+        "pg",
+        json!({"program":p.pg_exe(),"args":["-D",p.pgdata,"-p",port.to_string(),"-c","listen_addresses=127.0.0.1"],"cwd":p.pg_bin(),"silent":true,"log":p.pg_log(),"keep_on_exit":st["keep_on_exit"]}),
+    );
+    need(
+        id,
+        keep(st, "step", json!("pgwait")),
+        vec![
+            pg,
+            need_item(
+                "net.port_open",
+                "open",
+                json!({"port":port,"timeout_ms":3000}),
+            ),
+        ],
     )
 }
 
 pub fn on_deploy(id: u64, rq: &Rq) -> Value {
-    let form = &rq.form;
     let step = state_s(&rq.state, "step");
-
+    if matches!(step.as_str(), "dl" | "unzip" | "place" | "placed") {
+        if let Some(values) = rq.provided.as_object() {
+            for key in values.keys() {
+                if let Some(e) = got_err(&rq.provided, key) {
+                    return fail(id, &format!("{} ({})", e, key));
+                }
+            }
+        }
+    }
     match step.as_str() {
-        // 第一轮：能一次问齐的都问齐，省一轮就是省一轮。
-        "" => {
-            let pgport = fnum(form, "pg_port", 5432);
-            let list = vec![
+        "" => need(
+            id,
+            json!({"step":"probe"}),
+            vec![
                 need_item("env.info", "env", json!({})),
                 need_item("kv.get_all", "kv", json!({})),
-                need_item(
-                    "net.port_open",
-                    "pgopen",
-                    json!({ "port": pgport, "timeout_ms": 800 }),
-                ),
-                need_item(
-                    "proc.run",
-                    "docker",
-                    json!({
-                        "program": "docker.exe",
-                        "args": ["--version"],
-                        "timeout_ms": 15000
-                    }),
-                ),
-            ];
-            need(id, json!({ "step": "prep" }), list)
-        }
-
-        "prep" => {
-            if let Some(e) = got_err(&rq.provided, "env") {
-                return fail(id, &e);
-            }
-            let env = got(&rq.provided, "env");
-            let data_dir = s(env.get("data_dir"));
-            let elevated = env
-                .get("elevated")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let p = Paths::resolve(&data_dir, &fstr(form, "root"));
-            let port = fnum(form, "port", 8080);
-            let pgport = fnum(form, "pg_port", 5432);
-            let db_url_form = fstr(form, "db_url");
-            let pg_open = got(&rq.provided, "pgopen")
-                .get("open")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
-            let docker_ok = got(&rq.provided, "docker")
-                .get("code")
-                .and_then(|v| v.as_i64())
-                .map(|c| c == 0)
-                .unwrap_or(false);
-
-            let mode = match fstr(form, "db_mode").as_str() {
-                "portable" => "portable",
-                "docker" => "docker",
-                "existing" => "existing",
-                // 自动模式也以便携库为首选：它不依赖本机已经装了什么。
-                // 只有提权运行时便携库起不来（PostgreSQL 拒绝以管理员身份运行），
-                // 这时才去看现成的库或 docker；两样都没有就还是报便携库的限制。
-                _ => {
-                    if elevated && pg_open {
-                        "existing"
-                    } else if elevated && docker_ok {
-                        "docker"
-                    } else {
-                        "portable"
-                    }
-                }
-            };
-
-            // 「已有数据库」唯一的前提是连接串。auto 模式因为本机 5432 开着才选到它，
-            // 端口本身已经探过了；用户亲口选它时连接串可能指向别的机器，
-            // 而 net.port_open 只能探 127.0.0.1，拿本机端口当门槛会挡掉云端 Postgres 用户。
-            // 真连不通的话，后面的健康检查会明确报出来。
-            if mode == "existing" && db_url_form.is_empty() {
-                return fail(id, &t("deploy.need_db_url"));
-            }
-            if mode == "docker" && !docker_ok {
-                return fail(id, &t("deploy.docker_missing"));
-            }
-            if mode == "portable" && elevated {
-                return fail(id, &t("deploy.elevated"));
-            }
-
-            let db_url = if mode == "existing" {
-                db_url_form.clone()
-            } else {
-                cfg::pg_url(pgport, "postgres", "postgres", "teldrive")
-            };
-
-            let mut list = vec![
-                need_item("fs.mkdir", "mk_root", json!({ "path": p.root })),
-                need_item("fs.mkdir", "mk_bin", json!({ "path": p.bin })),
-                need_item("fs.mkdir", "mk_tmp", json!({ "path": p.tmp })),
-                need_item("fs.mkdir", "mk_scripts", json!({ "path": p.scripts })),
-                need_item("fs.mkdir", "mk_logs", json!({ "path": p.logs })),
-                need_item(
-                    "fs.write_text",
-                    "w_secrets",
-                    json!({
-                        "path": p.secrets_script(),
-                        "text": cfg::secrets_script()
-                    }),
-                ),
-                need_item(
-                    "fs.write_text",
-                    "w_pg",
-                    json!({
-                        "path": p.pg_script(),
-                        "text": cfg::pg_script(&p.pg_bin(), &p.pgdata)
-                    }),
-                ),
-                need_item(
-                    "http.download",
-                    "dl1",
-                    json!({
-                        "url": TELDRIVE_URL,
-                        "dest": format!("{}\\teldrive.zip", p.tmp),
-                        "max_bytes": MAX_TELDRIVE_ZIP
-                    }),
-                ),
-                need_item(
-                    "http.download",
-                    "dl2",
-                    json!({
-                        "url": RCLONE_URL,
-                        "dest": format!("{}\\rclone.zip", p.tmp),
-                        "max_bytes": MAX_RCLONE_ZIP
-                    }),
-                ),
-            ];
-            if mode == "portable" {
-                // tar 要往这个目录里解，先建出来；jar 本身解到 p.pg。
-                list.push(need_item(
-                    "fs.mkdir",
-                    "mk_pgsql",
-                    json!({
-                        "path": format!("{}\\pgsql", p.pg)
-                    }),
-                ));
-                list.push(need_item(
-                    "http.download",
-                    "dl3",
-                    json!({
-                        "url": PG_URL,
-                        "dest": format!("{}\\pg.jar", p.tmp),
-                        "max_bytes": MAX_PG_ZIP
-                    }),
-                ));
-            }
-
-            let st = json!({
-                "step": "dl",
-                "root": p.root,
-                "port": port,
-                "pgport": pgport,
-                "mode": mode,
-                "db_url": db_url,
-                // 代理只在第一轮的表单里拿得到，写 config.yaml 时要一路带下去。
-                "proxy": fstr(form, "proxy"),
-                // kv 只在第一轮取得到；后面几轮 provided 里只有本轮问的东西，
-                // 所以要写 kv 时得靠这份快照拼出合并写入。
-                "kv": got(&rq.provided, "kv"),
-            });
-            need(id, st, list)
-        }
-
-        "dl" => {
-            for (key, name) in [("dl1", "teldrive"), ("dl2", "rclone"), ("dl3", "pg")] {
-                if let Some(e) = got_err(&rq.provided, key) {
-                    return fail(id, &format!("{}（{}）：{}", t("deploy.step.dl"), name, e));
-                }
-            }
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            let mode = state_s(&rq.state, "mode");
-            let mut list = vec![
-                need_item(
-                    "fs.unzip",
-                    "u1",
-                    json!({
-                        "zip": format!("{}\\teldrive.zip", p.tmp),
-                        "dest": format!("{}\\teldrive", p.tmp)
-                    }),
-                ),
-                need_item(
-                    "fs.unzip",
-                    "u2",
-                    json!({
-                        "zip": format!("{}\\rclone.zip", p.tmp),
-                        "dest": format!("{}\\rclone", p.tmp)
-                    }),
-                ),
-            ];
-            if mode == "portable" {
-                list.push(need_item(
-                    "fs.unzip",
-                    "u3",
-                    json!({
-                        "zip": format!("{}\\pg.jar", p.tmp),
-                        "dest": p.pg
-                    }),
-                ));
-            }
-            let st = keep(rq.state.clone(), "step", json!("unzip"));
-            need(id, st, list)
-        }
-
-        "unzip" => {
-            for (key, name) in [("u1", "teldrive"), ("u2", "rclone"), ("u3", "pg")] {
-                if let Some(e) = got_err(&rq.provided, key) {
+            ],
+        ),
+        "probe" => probe(id, rq),
+        "plan" => plan(id, rq),
+        "dl" => unpack(id, rq.state.clone()),
+        "unzip" => prepare(id, rq.state.clone()),
+        "place" => place(id, rq.state.clone(), &rq.provided),
+        "placed" => {
+            if let Some(pg) = rq.provided.get("pg") {
+                let log = s(pg.get("stdout")) + &s(pg.get("stderr"));
+                if pg["code"] != 0
+                    && !log.contains("already in use")
+                    && !log.contains("already exists")
+                {
                     return fail(
                         id,
-                        &format!("{}（{}）：{}", t("deploy.step.unzip"), name, e),
+                        &format!("{} {}", t("deploy.step.db"), truncate(&log, 300)),
                     );
                 }
             }
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            let mode = state_s(&rq.state, "mode");
-            if mode == "portable" {
-                // 便携数据库下来的是 jar，里面的 txz 还得用系统自带的 tar 再解一层。
-                // tar 必须等上一步 fs.unzip 落盘，所以只能排到这一轮。
-                let list = vec![need_item(
-                    "proc.run",
-                    "pgx",
-                    json!({
-                        "program": "tar.exe",
-                        "args": [
-                            "-xf", format!("{}\\{}", p.pg, PG_TXZ),
-                            "-C", format!("{}\\pgsql", p.pg)
-                        ],
-                        "timeout_ms": 300000
-                    }),
-                )];
-                let st = keep(rq.state.clone(), "step", json!("untar"));
-                return need(id, st, list);
-            }
-            let st = keep(rq.state.clone(), "step", json!("find"));
-            need(id, st, find_list(&p))
+            launch(id, rq.state.clone())
         }
 
-        // 便携数据库多出来的这一轮：检查 tar 有没有把 txz 解开，然后回到正常流程。
-        "untar" => {
-            let res = got(&rq.provided, "pgx");
-            let code = res.get("code").and_then(|v| v.as_i64()).unwrap_or(0);
-            let stderr = s(res.get("stderr"));
-            if let Some(e) = got_err(&rq.provided, "pgx") {
-                return fail(id, &f(&t("deploy.untar_fail"), &[&e]));
-            }
-            if code != 0 {
-                let msg = if stderr.is_empty() {
-                    format!("tar.exe 退出码 {}", code)
-                } else {
-                    truncate(&stderr, 300)
-                };
-                return fail(id, &f(&t("deploy.untar_fail"), &[&msg]));
-            }
+        // 首次连接可能早于数据库恢复。最多额外等三轮，连同健康检查最多 16 轮。
+        "pgwait" | "pgrecheck" => {
             let p = Paths::new(&state_s(&rq.state, "root"));
-            let st = keep(rq.state.clone(), "step", json!("find"));
-            need(id, st, find_list(&p))
-        }
-
-        "find" => {
-            if let Some(e) = got_err(&rq.provided, "secret") {
-                return fail(id, &format!("{}：{}", t("deploy.step.secret"), e));
-            }
-            let teldrive = s(got(&rq.provided, "f1").get("path"));
-            let rclone = s(got(&rq.provided, "f2").get("path"));
-            if teldrive.is_empty() {
-                return fail(id, &format!("{}：teldrive.exe", t("deploy.step.find")));
-            }
-            if rclone.is_empty() {
-                return fail(id, &format!("{}：rclone.exe", t("deploy.step.find")));
-            }
-
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            let mode = state_s(&rq.state, "mode");
-            let pgport = state_s(&rq.state, "pgport").parse::<u16>().unwrap_or(5432);
-
-            let mut list = vec![
-                need_item(
-                    "fs.copy",
-                    "c1",
-                    json!({ "from": teldrive, "to": p.teldrive_exe() }),
-                ),
-                need_item(
-                    "fs.copy",
-                    "c2",
-                    json!({ "from": rclone, "to": p.rclone_exe() }),
-                ),
-            ];
-            if mode == "portable" {
-                list.push(need_item(
-                    "proc.run",
-                    "pg",
-                    json!({
-                        "program": "powershell.exe",
-                        "args": [
-                            "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
-                            "-File", p.pg_script()
-                        ],
-                        "timeout_ms": 600000
-                    }),
-                ));
-            } else if mode == "docker" {
-                list.push(need_item(
-                    "proc.run",
-                    "pg",
-                    json!({
-                        "program": "docker.exe",
-                        "args": [
-                            "run", "-d", "--name", "teldrive-pg",
-                            "-e", "POSTGRES_PASSWORD=postgres",
-                            "-e", "POSTGRES_DB=teldrive",
-                            "-p", format!("127.0.0.1:{}:5432", pgport),
-                            "postgres:17-alpine"
-                        ],
-                        "timeout_ms": 180000
-                    }),
-                ));
-            }
-
-            let st = keep(rq.state.clone(), "step", json!("secret"));
-            let st = keep(
-                st,
-                "secret_raw",
-                json!(s(got(&rq.provided, "secret").get("stdout"))),
-            );
-            need(id, st, list)
-        }
-
-        "secret" => {
-            for key in ["c1", "c2"] {
-                if let Some(e) = got_err(&rq.provided, key) {
-                    return fail(id, &format!("{}：{}", t("deploy.step.place"), e));
-                }
-            }
-            let mode = state_s(&rq.state, "mode");
-            if mode == "portable" || mode == "docker" {
-                let pg = got(&rq.provided, "pg");
-                if let Some(e) = got_err(&rq.provided, "pg") {
-                    return fail(id, &format!("{}：{}", t("deploy.step.db"), e));
-                }
-                let code = pg.get("code").and_then(|v| v.as_i64()).unwrap_or(-1);
-                let out = s(pg.get("stdout")) + &s(pg.get("stderr"));
-                let benign = out.contains("already in use") || out.contains("already exists");
-                if code != 0 && !benign {
-                    return fail(
-                        id,
-                        &format!("{}：{}", t("deploy.step.db"), truncate(&out, 300)),
-                    );
-                }
-            }
-
-            let raw = state_s(&rq.state, "secret_raw");
-            let mut hex = String::new();
-            let mut b64 = String::new();
-            for line in raw.lines() {
-                let line = line.trim();
-                if let Some(v) = line.strip_prefix("hex=") {
-                    hex = v.trim().to_string();
-                } else if let Some(v) = line.strip_prefix("b64=") {
-                    b64 = v.trim().to_string();
-                }
-            }
-            if hex.len() < 32 || b64.is_empty() {
-                return fail(
-                    id,
-                    &format!("{}：{}", t("deploy.step.secret"), truncate(&raw, 200)),
-                );
-            }
-
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            let port = state_s(&rq.state, "port").parse::<u16>().unwrap_or(8080);
-            let db_url = state_s(&rq.state, "db_url");
-            let proxy = state_s(&rq.state, "proxy");
-            let text = cfg::config_yaml(port, &db_url, &hex, &b64, &proxy);
-
-            // 便携数据库起服务放在单独一轮：这一轮只有写文件，拿不到进程句柄，
-            // 也判断不了端口有没有开。
-            let next = if mode == "portable" { "pgstart" } else { "cfg" };
-            let st = keep(rq.state.clone(), "step", json!(next));
-            let st = keep(st, "hex", json!(hex));
-            let st = keep(st, "b64", json!(b64));
-            let list = vec![need_item(
-                "fs.write_text",
-                "w_cfg",
-                json!({
-                    "path": p.cfg,
-                    "text": text
-                }),
-            )];
-            need(id, st, list)
-        }
-
-        // 便携数据库：用 proc.start 拉起 postgres.exe。
-        //
-        // 不能用 proc.run —— 宿主会把子进程的 stdout/stderr 接管并读到 EOF，
-        // 而常驻的 postgres 一直握着这两个管道，run 就永远不返回。
-        // proc.start 的输出直接追加进 logs\pg.log，启动后一秒内宿主就会返回句柄，
-        // 或者返回「进程启动后立刻退出 + 日志末尾」。
-        "pgstart" => {
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            let pgport = state_s(&rq.state, "pgport").parse::<u16>().unwrap_or(5432);
-            let st = keep(rq.state.clone(), "step", json!("pgwait"));
-            let list = vec![
-                need_item(
-                    "proc.start",
-                    "pg",
-                    json!({
-                        "program": p.pg_exe(),
-                        "args": [
-                            "-D", p.pgdata,
-                            "-p", pgport.to_string(),
-                            "-c", "listen_addresses=127.0.0.1"
-                        ],
-                        "cwd": p.pg_bin(),
-                        "silent": true,
-                        "log": p.pg_log(),
-                        // 部署结束时用户可能马上关掉 RCGUI 去挂载，库必须留着。
-                        "keep_on_exit": true
-                    }),
-                ),
-                need_item(
-                    "net.port_open",
-                    "open",
-                    json!({
-                        "port": pgport,
-                        "timeout_ms": 3000
-                    }),
-                ),
-            ];
-            need(id, st, list)
-        }
-
-        // 端口连得上才算数据库可用。proc.start 那一秒的观察只能证明进程没立刻死，
-        // 不能证明它已经在监听。
-        "pgwait" => {
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            let pgport = state_s(&rq.state, "pgport").parse::<u16>().unwrap_or(5432);
+            let port = fnum(&rq.state, "pgport", 5432);
+            let mut st = rq.state.clone();
             let open = is_open(&rq.provided, "open");
-            if let Some(e) = got_err(&rq.provided, "pg") {
-                // 端口已经有人在听：多半是上次部署留下的服务还活着，直接用它。
-                if open {
-                    let st = keep(rq.state.clone(), "pgproc", Value::Null);
-                    return run_need(id, st, &p);
+            if step == "pgwait" {
+                if let Some(e) = got_err(&rq.provided, "pg") {
+                    if !open {
+                        return fail(id, &f(&t("deploy.pg_start_fail"), &[&e]));
+                    }
+                } else {
+                    st["pgproc"] = got(&rq.provided, "pg");
                 }
-                return fail(id, &f(&t("deploy.pg_start_fail"), &[&e]));
             }
-            let started = got(&rq.provided, "pg");
-            let st = keep(
-                rq.state.clone(),
-                "pgproc",
-                json!({
-                    "handle": s(started.get("handle")),
-                    "pid": started.get("pid").cloned().unwrap_or(Value::Null)
-                }),
-            );
             if open {
                 return run_need(id, st, &p);
             }
-            let tries = rq
-                .state
-                .get("pgtries")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0);
-            if tries >= 2 {
-                return fail(
+            let tries = st["pgtries"].as_u64().unwrap_or(0);
+            if tries >= 3 {
+                let mut resp = fail(
                     id,
-                    &f(
-                        &t("deploy.pg_not_ready"),
-                        &[&pgport.to_string(), &p.pg_log()],
-                    ),
+                    &f(&t("deploy.pg_not_ready"), &[&port.to_string(), &p.pg_log()]),
                 );
+                resp["ops"] = json!([state_op(&st["kv"], |out| {
+                    out.insert("pgproc".into(), st["pgproc"].clone());
+                    out.insert("root".into(), st["root"].clone());
+                    out.insert("pgport".into(), json!(port));
+                    out.insert("mode".into(), json!("portable"));
+                })]);
+                return resp;
             }
-            let st = keep(st, "pgtries", json!(tries + 1));
-            let st = keep(st, "step", json!("pgrecheck"));
-            let list = vec![need_item(
-                "net.port_open",
-                "open",
-                json!({
-                    "port": pgport,
-                    "timeout_ms": 5000
-                }),
-            )];
-            need(id, st, list)
-        }
-
-        // 再多给一次机会：postgres 初始化完到能连上有时要一两秒。
-        "pgrecheck" => {
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            let pgport = state_s(&rq.state, "pgport").parse::<u16>().unwrap_or(5432);
-            if is_open(&rq.provided, "open") {
-                return run_need(id, rq.state.clone(), &p);
-            }
-            fail(
+            st["step"] = json!("pgrecheck");
+            st["pgtries"] = json!(tries + 1);
+            need(
                 id,
-                &f(
-                    &t("deploy.pg_not_ready"),
-                    &[&pgport.to_string(), &p.pg_log()],
-                ),
+                st,
+                vec![
+                    need_item(
+                        "proc.run",
+                        "delay",
+                        json!({"program":"ping.exe","args":["-n","3","127.0.0.1"],"timeout_ms":4500}),
+                    ),
+                    need_item(
+                        "net.port_open",
+                        "open",
+                        json!({"port":port,"timeout_ms":1500}),
+                    ),
+                ],
             )
-        }
-
-        "cfg" => {
-            if let Some(e) = got_err(&rq.provided, "w_cfg") {
-                return fail(id, &format!("{}：{}", t("deploy.step.cfg"), e));
-            }
-            let p = Paths::new(&state_s(&rq.state, "root"));
-            run_need(id, rq.state.clone(), &p)
         }
 
         "run" => {
@@ -670,7 +629,7 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
                 return fail(id, &format!("{}：{}", t("deploy.step.run"), e));
             }
             let started = got(&rq.provided, "start");
-            let port = state_s(&rq.state, "port").parse::<u16>().unwrap_or(8080);
+            let port = fnum(&rq.state, "port", 8080);
             let st = keep(rq.state.clone(), "step", json!("health"));
             let st = keep(st, "tries", json!(0));
             let st = keep(
@@ -693,58 +652,17 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
         }
 
         "health" => {
-            let port = state_s(&rq.state, "port").parse::<u16>().unwrap_or(8080);
-            let pgport = state_s(&rq.state, "pgport").parse::<u16>().unwrap_or(5432);
+            let port = fnum(&rq.state, "port", 8080);
             let tries = rq.state.get("tries").and_then(|v| v.as_u64()).unwrap_or(0);
             let health = got(&rq.provided, "health");
             let status = health.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
             let text = s(health.get("body"));
 
             if status == 200 {
-                let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
-                let mode = state_s(&rq.state, "mode");
-                let db_url = state_s(&rq.state, "db_url");
-                let hex = state_s(&rq.state, "hex");
-                let b64 = state_s(&rq.state, "b64");
-                let proc = rq.state.get("proc").cloned().unwrap_or(Value::Null);
-                let pgproc = rq.state.get("pgproc").cloned().unwrap_or(Value::Null);
-                if text.contains("degraded") {
-                    let ops = vec![state_op(&kv, |st| {
-                        st.insert("root".into(), json!(state_s(&rq.state, "root")));
-                        st.insert("port".into(), json!(port));
-                        st.insert("pgport".into(), json!(pgport));
-                        st.insert("mode".into(), json!(mode));
-                        st.insert("db_url".into(), json!(db_url));
-                        st.insert("signing_key".into(), json!(hex));
-                        st.insert("data_key".into(), json!(b64));
-                        st.insert("proc".into(), proc.clone());
-                        st.insert("pgproc".into(), pgproc.clone());
-                    })];
-                    let msg = f(&t("deploy.health_degraded"), &[&truncate(&text, 120)]);
-                    return done_ops(
-                        id,
-                        ops,
-                        json!({
-                            "status": msg,
-                            "lamp": "warn",
-                            "progress": 100,
-                            "enabled": { "deploy": true, "start": false, "stop": true },
-                            "toast": { "level": "warn", "message": msg },
-                        }),
-                    );
-                }
                 return finish(
                     id,
-                    &kv,
-                    &state_s(&rq.state, "root"),
-                    port,
-                    pgport,
-                    &mode,
-                    &db_url,
-                    &state_s(&rq.state, "proxy"),
-                    &(hex, b64),
-                    &proc,
-                    &pgproc,
+                    &rq.state,
+                    text.contains("degraded").then_some(text.as_str()),
                 );
             }
 

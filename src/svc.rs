@@ -2,7 +2,7 @@
 //
 // 三件事：看 `bin\teldrive.exe` 在不在、用它和已有的 `config.yaml` 起一个
 // 进程（日志追加到 `logs\teldrive.log`）、把它停掉。
-// 「在跑」以端口为准：进程是 `keep_on_exit` 起的，关掉 RCGUI 它还活着，而宿主
+// 未启用随软件启停时，关闭 RCGUI 后进程仍会存活，而宿主
 // 一重启进程表就空了，只有端口能说明真实状态；句柄和 pid 只用来停止。
 
 use crate::deploy::TELDRIVE_VER;
@@ -13,6 +13,14 @@ use crate::store::with_qr;
 use serde_json::{json, Value};
 
 const DEFAULT_PORT: u16 = 8080;
+
+/// 「随软件启停」：开着时 teldrive 与便携库由宿主在 RCGUI 退出时一起收掉。
+///
+/// 开关是宿主持久化的表单字段（勾选框落盘成 `"true"`/`"false"`），每轮调用都会
+/// 通过 `params.form` 带进来，所以这里每轮重读，不往插件 state 里塞。
+fn follow_app(form: &Value) -> bool {
+    fbool(form, "follow_app")
+}
 
 /// kv 里记的部署根目录与端口。没部署过时 root 是空串，`Paths` 也就不用当真。
 fn ctx(kv: &Value) -> (Paths, u16) {
@@ -273,7 +281,222 @@ pub fn on_state(id: u64, rq: &Rq) -> Value {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::Map;
+
+    /// 只回答启停流程会问到的那几个能力，顺便记下每次 `proc.start` 的
+    /// `keep_on_exit`，用来断言「随软件启停」真的传到了宿主。
+    struct Fake {
+        kv: Value,
+        running: bool,
+        pg_running: bool,
+        start_fails: bool,
+        keep: Vec<bool>,
+        calls: Vec<String>,
+    }
+
+    impl Fake {
+        fn new() -> Fake {
+            Fake {
+                kv: json!({
+                    "root": "C:\\data\\plugins\\teldrive",
+                    "port": 8080,
+                    "mode": "portable",
+                    "pgport": 5433,
+                }),
+                running: false,
+                pg_running: false,
+                start_fails: false,
+                keep: Vec::new(),
+                calls: Vec::new(),
+            }
+        }
+
+        fn answer(&mut self, cap: &str, p: &Value) -> Value {
+            match cap {
+                "kv.get_all" => json!({ "_state": self.kv }),
+                "fs.meta" => json!({ "exists": true }),
+                "net.port_open" => {
+                    let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                    json!({ "open": if port == 5433 { self.pg_running } else { self.running } })
+                }
+                "proc.start" => {
+                    let program = s(p.get("program"));
+                    self.keep.push(
+                        p.get("keep_on_exit")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true),
+                    );
+                    if program.ends_with("postgres.exe") {
+                        self.pg_running = true;
+                        json!({ "handle": "pg#1", "pid": 11 })
+                    } else if self.start_fails {
+                        json!({ "_error": "进程启动后立刻退出" })
+                    } else {
+                        self.running = true;
+                        json!({ "handle": "td#1", "pid": 12 })
+                    }
+                }
+                "proc.status" => json!({ "running": self.running, "pid": 12 }),
+                "http.text" => json!({ "status": 200, "body": "ok" }),
+                other => panic!("unexpected capability in test: {other}"),
+            }
+        }
+    }
+
+    /// 走真实的 dispatch，把 need 一个个喂回去，返回收尾那一轮的回包。
+    fn drive(f: &mut Fake, action: &str, form: Value) -> Value {
+        let mut provided = Map::new();
+        let mut state = Value::Null;
+        for _ in 0..16 {
+            let params = json!({
+                "action": action,
+                "form": form,
+                "provided": Value::Object(provided),
+                "state": state,
+                "lang": "zh",
+            });
+            let out = crate::dispatch(1, &params);
+            if let Some(list) = out.get("need").and_then(|v| v.as_array()).cloned() {
+                provided = Map::new();
+                for item in list {
+                    let cap = s(item.get("cap"));
+                    let key = s(item.get("key"));
+                    let p = item.get("params").cloned().unwrap_or(Value::Null);
+                    f.calls.push(cap.clone());
+                    let v = f.answer(&cap, &p);
+                    provided.insert(key, v);
+                }
+                state = out.get("state").cloned().unwrap_or(Value::Null);
+                continue;
+            }
+            return out;
+        }
+        panic!("状态机 16 轮内没有结束");
+    }
+
+    fn body_of(out: &Value) -> Value {
+        out.get("result")
+            .and_then(|r| r.get("body"))
+            .cloned()
+            .unwrap_or(Value::Null)
+    }
+
+    #[test]
+    fn autostart_does_nothing_when_the_toggle_is_off() {
+        let mut f = Fake::new();
+        let out = drive(&mut f, "autostart", json!({ "follow_app": "false" }));
+        assert!(f.calls.is_empty(), "不该问任何能力: {:?}", f.calls);
+        assert_eq!(body_of(&out), json!({}));
+    }
+
+    #[test]
+    fn autostart_stays_quiet_when_the_plugin_is_not_deployed() {
+        let mut f = Fake::new();
+        f.kv = json!({ "root": "", "port": 8080 });
+        let out = drive(&mut f, "autostart", json!({ "follow_app": "true" }));
+        assert_eq!(f.calls, vec!["kv.get_all"], "只取 kv 就该收手");
+        assert_eq!(body_of(&out), json!({}));
+        assert!(f.keep.is_empty(), "没部署不该起任何进程");
+    }
+
+    #[test]
+    fn autostart_never_starts_a_second_instance_on_an_open_port() {
+        let mut f = Fake::new();
+        f.running = true;
+        drive(&mut f, "autostart", json!({ "follow_app": "true" }));
+        assert!(
+            !f.calls.iter().any(|c| c == "proc.start"),
+            "端口已开就不能再起一个: {:?}",
+            f.calls
+        );
+    }
+
+    #[test]
+    fn autostart_brings_the_portable_database_up_first_and_leaves_no_survivor() {
+        let mut f = Fake::new();
+        let out = drive(&mut f, "autostart", json!({ "follow_app": "true" }));
+        assert_eq!(
+            f.keep,
+            vec![false, false],
+            "便携库与 teldrive 都要跟着 RCGUI 退出: {:?}",
+            f.calls
+        );
+        let out_text = format!("{out:?}");
+        assert!(out_text.contains("td#1"), "句柄要写回 kv: {out_text}");
+        assert!(out_text.contains("pg#1"), "库句柄也要记下: {out_text}");
+        assert!(
+            f.calls.iter().any(|c| c == "net.port_open"),
+            "起库之后要先等端口就绪: {:?}",
+            f.calls
+        );
+    }
+
+    #[test]
+    fn autostart_keeps_the_handle_when_teldrive_fails_to_start() {
+        let mut f = Fake::new();
+        f.kv = json!({
+            "root": "C:\\data\\plugins\\teldrive",
+            "port": 8080,
+            "mode": "portable",
+            "pgport": 5433,
+            "pgproc": { "handle": "pg#1", "pid": 11 },
+        });
+        f.pg_running = true;
+        f.start_fails = true;
+        let out = drive(&mut f, "autostart", json!({ "follow_app": "true" }));
+        // pg 已经在跑，只剩 teldrive 起不来：安静收场，但库的句柄要记进 kv。
+        assert!(
+            f.keep.iter().all(|k| !k),
+            "开关开启后由宿主清理子进程: {:?}",
+            f.keep
+        );
+        assert!(
+            format!("{out:?}").contains("pg#1"),
+            "库句柄要留着，「停止」才停得掉: {out:?}"
+        );
+        assert!(body_of(&out).get("toast").is_none(), "自启动失败不该弹提示");
+    }
+
+    #[test]
+    fn manual_start_follows_the_toggle_too() {
+        let mut off = Fake::new();
+        drive(&mut off, "start", json!({ "follow_app": "false" }));
+        assert_eq!(
+            off.keep,
+            vec![true, true],
+            "关着开关时 teldrive 要活过 RCGUI: {:?}",
+            off.calls
+        );
+
+        let mut on = Fake::new();
+        drive(&mut on, "start", json!({ "follow_app": "true" }));
+        assert_eq!(
+            on.keep,
+            vec![false, false],
+            "开着开关时 teldrive 随 RCGUI 退出: {:?}",
+            on.calls
+        );
+    }
+}
+
 pub fn on_start(id: u64, rq: &Rq) -> Value {
+    start_impl(id, rq, false)
+}
+
+/// 启动事件只处理已经部署的实例。面板刷新不走这条路径。
+pub fn on_autostart(id: u64, rq: &Rq) -> Value {
+    if !follow_app(&rq.form) {
+        return done(id, json!({}));
+    }
+    start_impl(id, rq, true)
+}
+
+fn start_impl(id: u64, rq: &Rq, auto: bool) -> Value {
+    // 开关每轮都由宿主带进来，所以每轮重算；这样用户在面板上改完再点启动就生效。
+    let keep = !follow_app(&rq.form);
     match state_s(&rq.state, "step").as_str() {
         "" => need(
             id,
@@ -285,6 +508,9 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
             let kv = got(&rq.provided, "kv");
             let (p, port) = ctx(&kv);
             if p.root.is_empty() {
+                if auto {
+                    return done(id, json!({}));
+                }
                 return fail(id, &t("deploy.need_path"));
             }
             need(
@@ -292,6 +518,7 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
                 json!({ "step": "meta", "kv": kv }),
                 vec![
                     need_item("fs.meta", "exe", json!({ "path": p.teldrive_exe() })),
+                    need_item("fs.meta", "cfgmet", json!({"path":p.cfg})),
                     // 探端口就知道服务还在不在：RCGUI 重启后宿主进程表是空的，
                     // kv 里留下的句柄查不出真实状态，而进程本身可能还活着。
                     need_item(
@@ -306,16 +533,18 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
         "meta" => {
             let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
             let (p, port) = ctx(&kv);
-            if !got(&rq.provided, "exe")
-                .get("exists")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false)
-            {
+            if !file_ready(&rq.provided, "exe") || !file_ready(&rq.provided, "cfgmet") {
+                if auto {
+                    return done(id, json!({}));
+                }
                 return fail(id, &t("svc.not_deployed"));
             }
             // 端口通着就是已经在跑了 —— 可能是上一次 RCGUI 会话留下的（keep_on_exit
             // 让进程活到了现在），那种情况下 kv 里的句柄早就失效，只有端口说实话。
             if open_of(&rq.provided, "topen") {
+                if auto {
+                    return done(id, json!({}));
+                }
                 return done(
                     id,
                     json!({
@@ -339,7 +568,7 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
                     )],
                 );
             }
-            start_need(id, &kv, &p, port, &Value::Null)
+            start_need(id, &kv, &p, port, &Value::Null, keep)
         }
 
         // 库端口不通才去拉 postgres；通了说明已经有实例，别起第二个。
@@ -354,38 +583,76 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
                 // 端口已经通了：库里可能还留着我们自己起的那个实例的句柄，带上它，
                 // 免得 report 又把句柄写成空、之后「停止」停不掉库。
                 let pgproc = kv_state(&kv).get("pgproc").cloned().unwrap_or(Value::Null);
-                return start_need(id, &kv, &p, port, &pgproc);
+                return start_need(id, &kv, &p, port, &pgproc, keep);
             }
-            let pg_port = pg_port_of(&kv).to_string();
             need(
                 id,
                 json!({ "step": "pgup", "kv": kv, "port": port }),
-                vec![need_item(
-                    "proc.start",
-                    "pgproc",
-                    json!({
-                        "program": p.pg_exe(),
-                        "args": ["-D", p.pgdata, "-p", pg_port, "-c", "listen_addresses=127.0.0.1"],
-                        "cwd": p.pg_bin(),
-                        "silent": true,
-                        "log": p.pg_log(),
-                        // 库要活到用户主动停它为止：关掉 RCGUI 就停库，正在考的
-                        // 挂载立刻失效，下次开 GUI 还得重来一遍。
-                        "keep_on_exit": true,
-                    }),
-                )],
+                vec![pg_start_need(&p, pg_port_of(&kv), keep)],
             )
         }
 
         // postgres 刚起，宿主已经确认它没立刻退出；把句柄带上继续起 teldrive。
         "pgup" => {
             let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
-            let (p, port) = ctx(&kv);
+            let (_, port) = ctx(&kv);
             if let Some(e) = got_err(&rq.provided, "pgproc") {
                 return fail(id, &f(&t("svc.pg_start_fail"), &[&e]));
             }
             let pgproc = got(&rq.provided, "pgproc");
-            start_need(id, &kv, &p, port, &pgproc)
+            if s(pgproc.get("handle")).is_empty() {
+                return fail(id, &t("svc.not_deployed"));
+            }
+            need(
+                id,
+                json!({"step":"pgready","kv":kv,"port":port,"pgproc":pgproc,"tries":0}),
+                vec![need_item(
+                    "net.port_open",
+                    "pgopen",
+                    json!({"port":pg_port_of(&kv),"timeout_ms":1500}),
+                )],
+            )
+        }
+        // timeout_ms 只约束单次连接。服务拒绝连接时会立即返回，必须隔一段时间再探测。
+        "pgready" => {
+            let kv = kv_pick(rq);
+            let (p, port) = ctx(&kv);
+            let pgproc = rq.state.get("pgproc").cloned().unwrap_or(Value::Null);
+            if open_of(&rq.provided, "pgopen") {
+                return start_need(id, &kv, &p, port, &pgproc, keep);
+            }
+            let tries = rq.state["tries"].as_u64().unwrap_or(0);
+            if tries >= 3 {
+                let mut resp = fail(
+                    id,
+                    &f(
+                        &t("deploy.pg_not_ready"),
+                        &[&pg_port_of(&kv).to_string(), &p.pg_log()],
+                    ),
+                );
+                resp["ops"] = json!([state_op(&kv, |st| {
+                    st.insert("pgproc".into(), pgproc);
+                })]);
+                return resp;
+            }
+            let mut st = rq.state.clone();
+            st["tries"] = json!(tries + 1);
+            need(
+                id,
+                st,
+                vec![
+                    need_item(
+                        "proc.run",
+                        "delay",
+                        json!({"program":"ping.exe","args":["-n","3","127.0.0.1"],"timeout_ms":4500}),
+                    ),
+                    need_item(
+                        "net.port_open",
+                        "pgopen",
+                        json!({"port":pg_port_of(&kv),"timeout_ms":1500}),
+                    ),
+                ],
+            )
         }
 
         // 进程刚起，给它一秒，然后同时问「还活着吗」和「健康检查通吗」。
@@ -396,8 +663,23 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
                 .get("port")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(DEFAULT_PORT as u64) as u16;
+            let start_error = |msg: String| {
+                let mut response = fail(id, &msg);
+                if auto {
+                    response["result"]["body"]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("toast");
+                }
+                if let Some(pg) = rq.state.get("pgproc") {
+                    response["ops"] = json!([state_op(&kv, |st| {
+                        st.insert("pgproc".into(), pg.clone());
+                    })]);
+                }
+                response
+            };
             if let Some(e) = got_err(&rq.provided, "proc") {
-                return fail(id, &f(&t("svc.start_fail"), &[&e]));
+                return start_error(f(&t("svc.start_fail"), &[&e]));
             }
             let proc = got(&rq.provided, "proc");
             if proc
@@ -408,7 +690,7 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
             {
                 // proc.start 没给句柄：说明它已经退出了，后面的 status 查不到。
                 let (p, _) = ctx(&kv);
-                return fail(id, &f(&t("svc.instant_exit"), &[&p.log_file]));
+                return start_error(f(&t("svc.instant_exit"), &[&p.log_file]));
             }
             let mut st = json!({ "step": "report", "kv": kv, "port": port, "proc": proc });
             if let Some(pg) = rq.state.get("pgproc") {
@@ -474,7 +756,9 @@ pub fn on_start(id: u64, rq: &Rq) -> Value {
             } else if code == 200 {
                 body["status"] = json!(f(&t("svc.running"), &[&port.to_string()]));
                 body["lamp"] = json!("ok");
-                body["toast"] = json!({ "level": "info", "message": t("svc.started") });
+                if !auto {
+                    body["toast"] = json!({ "level": "info", "message": t("svc.started") });
+                }
             } else {
                 // 进程活着但健康检查还没好（迁移建表要几秒）：报 warn，不拦用户。
                 body["status"] = json!(f(&t("svc.health_wait"), &[&code.to_string()]));
@@ -511,7 +795,25 @@ fn kill_need(key: &str, pid: u64, exe: &str, log: &str) -> Value {
     )
 }
 
-fn start_need(id: u64, kv: &Value, p: &Paths, port: u16, pgproc: &Value) -> Value {
+/// 便携数据库的 `proc.start`。`keep` 与 teldrive 保持一致：随软件启停时库也必须
+/// 跟着走，否则 RCGUI 退出后留一个没人管的 postgres。
+fn pg_start_need(p: &Paths, pg_port: u16, keep: bool) -> Value {
+    need_item(
+        "proc.start",
+        "pgproc",
+        json!({
+            "program": p.pg_exe(),
+            "args": ["-D", p.pgdata, "-p", pg_port.to_string(), "-c", "listen_addresses=127.0.0.1"],
+            "cwd": p.pg_bin(),
+            "silent": true,
+            "log": p.pg_log(),
+            "keep_on_exit": keep,
+        }),
+    )
+}
+
+/// teldrive 自身的进程。keep 决定宿主退出后是否保留。
+fn start_need(id: u64, kv: &Value, p: &Paths, port: u16, pgproc: &Value, keep: bool) -> Value {
     let list = vec![need_item(
         "proc.start",
         "proc",
@@ -523,9 +825,10 @@ fn start_need(id: u64, kv: &Value, p: &Paths, port: u16, pgproc: &Value) -> Valu
             // 同时必须给 log，否则 teldrive 的输出会被丢掉。
             "silent": true,
             "log": p.log_file,
-            // 服务要活到用户主动停它为止：rclone 的 teldrive 后端全靠这个
+            // 默认让服务活到用户主动停它为止：rclone 的 teldrive 后端全靠这个
             // 进程回话，关掉 GUI 就把它带走，正在用的挂载会立刻失效。
-            "keep_on_exit": true,
+            // 勾了「随软件启停」则反过来，交给宿主在退出时收掉。
+            "keep_on_exit": keep,
         }),
     )];
     let mut st = json!({ "step": "up", "kv": kv, "port": port });

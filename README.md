@@ -9,7 +9,15 @@ RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldr
 - 一个 Telegram 账号，能收到验证码。
 - 挂载那一步要求 RCGUI 当前连接的 rclone 带 `teldrive` 后端 —— 原版 rclone 没有，得用 tgdrive 的 fork。插件在创建远程前会先向 rclone 要一次后端列表，缺后端时不会硬建，而是把三条可选做法写在面板上。
 
-下面写的是 0.4.1 发布后的样子。**这一版还没有发布**：已发布的版本是 0.3.0、0.2.0，`plugins/manifest.json` 里现在填的也还是发布过的那个版本；0.4.1 要等这里的 Release 建好之后才能引用。
+## 0.4.2
+
+已有用户升级前请先备份数据并完全退出 RCGUI，保留原插件目录和其中的 `config.yaml`、`kv.json`、`bin`、`pg`、`pgdata`。手动更新插件时只覆盖 `config.json`、`main.wasm` 和 `check.sha256`。RCGUI 0.3.7 的 ZIP 升级会整体替换插件目录，默认数据位于该目录时请勿卸载或整目录替换。
+
+**一键部署** 先检查所选目录的 `bin` 和根目录，复用已有的 Teldrive、rclone 和便携 PostgreSQL，仅下载缺少的组件。配置未变时保留原文件、密钥和已记录的版本。已运行的服务只做健康检查。改端口或数据库前请先停服务。配置无法读取或已有数据库缺少原密钥时，先恢复备份。
+
+**随软件启停** 位于「部署 → 服务」，默认关闭。勾选后，已部署服务会随 RCGUI 启动。真正退出时，宿主清理由本次会话启动的 Teldrive 和便携 PostgreSQL。外部数据库及已在运行的外部进程不受影响。最小化到托盘不会触发退出。开关立即保存，已运行的服务要点一次「停止」再点「启动」，才能采用新的退出设置。
+
+**宿主兼容性**　RCGUI 原始提交 `d00d52c` 在连接 rclone 成功后会跳过自启动。请同时使用配套宿主补丁，或使用已经支持在连接成功时分发 `plugin_setting.on_start = "autostart"` 的宿主。单装插件即可修复重复下载。
 
 不用申请 `api_id` / `api_hash`：teldrive 的 `telegram.app-id` / `app-hash` 是写死在 `src/cfg.rs` 里的常量（跟官方示例配置一致），要换就改那两行。
 
@@ -19,7 +27,7 @@ RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldr
 
 | 页 | 里面有什么 |
 | --- | --- |
-| 部署 / Deployment | 数据目录、HTTP 端口、数据库方式与连接串、一键部署、启动/停止 |
+| 部署 / Deployment | 数据目录、HTTP 端口、数据库方式与连接串、一键部署、启动/停止、随软件启停 |
 | Telegram 登录 / Telegram sign-in | 扫码登录、验证码登录、两步验证密码、退出登录 |
 | 频道与机器人 / Channel and bots | 建频道、选频道、加机器人 token、选/删机器人 |
 | 远程挂载 / Remote and mount | 远程名、盘符、创建远程、挂载、卸载、传输代理 |
@@ -33,18 +41,18 @@ RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldr
 
 ```powershell
 cd scripts
-pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.1.zip，并打印 zip 的 sha256
+pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.2.zip，并打印 zip 的 sha256
 ```
 
-把打印出来的 id / 版本 / sha256 抄进本体仓库的 `plugins/manifest.json`（0.4.1 的 Release 还没建，下面这份等发版之后再用，`sha256` 用打包脚本打印的那串）：
+把打印出来的 id / 版本 / sha256 抄进本体仓库的 `plugins/manifest.json`。`sha256` 用 Release 正文里那一串：本地打出来的 zip 与 Release 里的 zip 三个条目（`config.json`、`main.wasm`、`check.sha256`）逐字节一致，但压缩时的时间戳不同，整包哈希对不上；宿主校验的是整包，必须照抄 Release 里那个。
 
 ```json
 {
   "id": "teldrive",
   "name": "teldrive",
   "repo": "https://github.com/h897105167/rcgui-plugin-teldrive",
-  "tag": "v0.4.1",
-  "asset": "teldrive-0.4.1.zip",
+  "tag": "v0.4.2",
+  "asset": "teldrive-0.4.2.zip",
   "sha256": "打包脚本打印的那串",
   "dir": "teldrive"
 }
@@ -56,7 +64,7 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.1.zip，并打印 zip �
 
 1. **部署页**：数据目录（默认在 RCGUI 数据目录下）、HTTP 端口 8080、数据库端口 5432。
 2. **数据库**：默认「便携数据库」；手上已经有 PostgreSQL（本机、服务器或云数据库）就选「已有数据库」并把连接串贴上去，一个字节都不用下载；「自动」按本机 5432 → docker → 便携版这个顺序挑。
-3. 点 **一键部署**：下载 teldrive、tgdrive 的 rclone fork（便携库模式再加 PostgreSQL 17.6）→ 解压（便携库是 jar 里的 txz，再解一层）→ 生成签名密钥与数据密钥 → 写 `config.yaml` → 启动 → 轮询 `/health/ready`，最多重试 3 次。
+3. 点 **一键部署**。全新安装会下载 Teldrive、rclone 和所选的便携数据库，生成密钥并启动服务。再次部署只补齐缺件。随后检查 `/health/ready`，最多重试 3 次。
 4. **Telegram 登录页**：填国际格式手机号（`+8613800138000`）→ 发送验证码 → 提交验证码；开了两步验证的账号会再要一次密码。登录成功后插件顺手建一个 API key，它的 secret 就是后面远程用的 `api_key`。
 5. **频道与机器人页**：频道名留空就用默认名；机器人 token 要先在 [@BotFather](https://t.me/BotFather) 里 `/newbot` 建好，每行一个粘进来。
 6. **远程挂载页**：远程名默认 `teldrive`，盘符默认 `T:`（填 `t`、`T:\`、`t:/` 都行）→ 创建远程 → 挂载。
@@ -81,7 +89,7 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.1.zip，并打印 zip �
 
 - 上游 release 里没有 `teldrive_checksums.txt`，或者校验文件里没有这个 zip 的那一行：不安装，面板上直接说“拿不到可信校验值”。宿主下载器返回的 sha256 与校验文件不一致时同样不安装。任何一环拿不到 sha256（包括解包后的 exe）都算失败，不当成"跳过"。
 - 端口通着但宿主不认识本插件的进程句柄：说明这个 teldrive 是别人（或你手动）起的，插件拒绝替换，请你自己先停。插件不会按历史 pid 去杀进程（pid 会被系统复用，杀错就是别人的进程）；确实要用 pid 时，先用 `Get-CimInstance` 核对那个 pid 的映像路径就是本插件的 `teldrive.exe` 才动手。
-- 只替换 `bin\teldrive.exe` 这一个文件，不复用「一键部署」那条路 —— 那条路会重写 `config.yaml` 并重新初始化数据库。
+- 升级操作只替换 `bin\teldrive.exe`。已有可用程序时，「一键部署」会保留本地版本。
 
 `fs.rename` 在宿主里不存在，所以替换实际是「复制覆盖 + 复核 sha256」，不是原子 rename。覆盖前已经停服并做了备份，最坏情况是被占用失败，那时插件会回滚并说明。整条升级链 13 轮宿主调用，连回滚分支也在轮数上限内（默认 16 轮，`update` 这类动作 32 轮）。
 
@@ -116,17 +124,17 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.1.zip，并打印 zip �
 cargo fmt
 cargo test
 cargo check --target wasm32-wasip1
-cargo build --release --target wasm32-wasip1   # → target/wasm32-wasip1/release/main.wasm，约 300 KB
+cargo build --release --target wasm32-wasip1   # → target/wasm32-wasip1/release/main.wasm
 pwsh scripts/pack.ps1 -SkipBuild               # 只重新打包，不重新编译
 ```
 
 插件是 WASI 程序：宿主把请求 JSON 写进 stdin，插件把应答 JSON 写到 stdout。一次操作可以要求宿主先做若干件事（读 kv、下载、运行命令…），宿主把结果回填后再调一次，默认最多 16 轮（`update` 这类动作 32 轮）。协议细节见本体的 `docs/PLUGIN.md`。
 
-不开 RCGUI 也能验：本机有 Node（≥ 20）就够，用 Node 的 WASI 直接跑 wasm，再用一个几十行的脚本冒充宿主，把每轮 need 的能力用假数据答回去。真实宿主只在最后一步（真下载、真正起进程）才有区别，所以「状态机有没有走对、文案对不对、按钮亮不亮」这类问题都能这样查出来。缺省表单放 `form-<action>.json`，一轮里写回的 kv 由脚本自己累积，相当于宿主的持久化。
+构建完成后，在仓库根目录用 Node.js 20 或更高版本运行 `node scripts/check-deploy.mjs`。脚本运行实际 WASM，模拟文件、网络、数据库和进程能力，检查部署动作、重复启动、健康检查、升级与回滚。不会连接实际服务。
 
 ```
 src/main.rs    WASI 入口、manifest、按 action 分发
-src/deploy.rs 一键部署状态机（prep → dl → unzip → find → secret → cfg → run → health）
+src/deploy.rs 一键部署状态机（探测本地文件 → 按需补齐 → 启动或复用 → 健康检查）
 src/update.rs 检查与原地升级（下载 → 校验 → 备份 → 停服 → 替换 → 起服 → 有界轮询健康检查，必要时逐步回滚）
 src/svc.rs    启停服务、面板刷新
 src/store.rs  Telegram 登录、建频道、加机器人

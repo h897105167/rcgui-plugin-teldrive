@@ -4,6 +4,121 @@
 // 这里只覆盖与部署方式相关的几项（监听端口、数据库地址、密钥），其余交给默认值。
 // 这样官方升级新增的键不会因为我们的模板过时而失效。
 
+/// 从已落盘的 `config.yaml` 里读出的、决定「能不能原样复用」的几项。
+///
+/// 不引入 YAML 依赖：插件编成 wasm，多一个 crate 就多一份体积；这里只需要
+/// `config_yaml` 自己生成的那套「段名 + 两空格 + key: value」结构。
+#[derive(Default, Clone, Debug)]
+pub struct ConfigFacts {
+    pub address: String,
+    pub db_url: String,
+    pub proxy: String,
+    pub signing_key: String,
+    pub data_key: String,
+}
+
+/// 把一行 `key: value` 的值取出来：去掉成对的引号，再去掉裸值后面的行内注释。
+fn scalar(raw: &str) -> String {
+    let v = raw.trim();
+    if let Some(quote @ ('"' | '\'')) = v.chars().next() {
+        // 引号内可以含 #。引号后的注释不属于密钥或数据库地址。
+        for (end, _) in v.match_indices(quote).skip(1) {
+            let rest = v[end + 1..].trim_start();
+            if rest.is_empty() || rest.starts_with('#') {
+                return v[1..end].to_string();
+            }
+        }
+        return String::new();
+    }
+    // 只在「空格 + #」处截断：连接串里直接出现的 `#` 不是注释。
+    match v.find(" #") {
+        Some(i) => v[..i].trim_end().to_string(),
+        None => v.to_string(),
+    }
+}
+
+/// 只认两层的极简 YAML：顶层 `section:`，其下缩进的 `key: value`。
+/// 其它行（注释、空行、更深层嵌套）一律跳过。
+pub fn parse_config_yaml(text: &str) -> ConfigFacts {
+    let mut out = ConfigFacts::default();
+    let mut section = String::new();
+    let mut fields_indent = None;
+    for line in text.trim_start_matches('\u{feff}').lines() {
+        let line = line.trim_end();
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        let Some((key, value)) = trimmed.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        if indent == 0 {
+            section = key.to_string();
+            fields_indent = None;
+            continue;
+        }
+        if indent != *fields_indent.get_or_insert(indent) {
+            continue;
+        }
+        let value = scalar(value);
+        match (section.as_str(), key) {
+            ("http", "address") => out.address = value,
+            ("database", "url") => out.db_url = value,
+            ("telegram", "proxy") => out.proxy = value,
+            ("security", "signing-key") => out.signing_key = value,
+            ("security", "data-key") => out.data_key = value,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// 已有 `config.yaml` 是否就是「按这份表单部署出来的」那一份。
+///
+/// 全部命中才返回 true：监听地址里的端口、数据库连接串、代理（空表示不写这一行）、
+/// 以及两把密钥都还在。任何一项对不上都意味着要重写配置，不能算「安装未变」。
+pub fn config_matches(f: &ConfigFacts, port: u16, db_url: &str, proxy: &str) -> bool {
+    if f.address.trim() != format!("127.0.0.1:{}", port) {
+        return false;
+    }
+    if f.db_url.trim() != db_url.trim() {
+        return false;
+    }
+    if f.proxy.trim() != proxy.trim().replace('"', "") {
+        return false;
+    }
+    f.signing_key.len() >= 32 && !f.data_key.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn reads_real_template_and_distinguishes_changed_settings() {
+        let key = "b".repeat(64);
+        let db = "postgres://example.invalid/test?sslmode=disable";
+        for proxy in ["", "socks5://localhost:9661"] {
+            let yaml = config_yaml(8911, db, &key, "sample", proxy);
+            let f = parse_config_yaml(&yaml);
+            assert!(config_matches(&f, 8911, db, proxy));
+            assert!(!config_matches(&f, 8080, db, proxy));
+            assert!(!config_matches(&f, 8911, "changed", proxy));
+            assert!(!config_matches(&f, 8911, db, "https://example.invalid"));
+            assert_eq!(f.signing_key, key);
+            assert_eq!(f.data_key, "sample");
+        }
+    }
+    #[test]
+    fn quoted_keys_and_comments_do_not_change_secrets() {
+        let f=parse_config_yaml("\u{feff}security:\r\n  signing-key: 'keep' # note\r\n  data-key: \"abc+/=\" # note\r\n  extra:\r\n    data-key: unrelated\r\ndatabase:\r\n  url: \"postgres://example.invalid/a#b\" # note");
+        assert_eq!(f.signing_key, "keep");
+        assert_eq!(f.data_key, "abc+/=");
+        assert_eq!(f.db_url, "postgres://example.invalid/a#b");
+    }
+}
+
 /// teldrive 的配置。db_url 里可能带 `?sslmode=disable`，不是 YAML 特殊字符，可裸写；
 /// 但密钥是 base64，含 `+` `/` `=`，统一加双引号最稳。
 pub fn config_yaml(

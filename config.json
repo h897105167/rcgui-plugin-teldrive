@@ -1,7 +1,7 @@
 {
   "id": "teldrive",
   "name": { "zh": "Teldrive", "en": "Teldrive" },
-  "version": "0.4.1",
+  "version": "0.4.2",
   "entry": "main.wasm",
   "description": {
     "zh": "部署 teldrive、登录 Telegram、建频道与机器人、建远程并挂载，可原地升级 teldrive",
@@ -14,6 +14,7 @@
   "platform": "windows",
   "plugin_setting": {
     "version": 2,
+    "on_start": "autostart",
     "summary": { "zh": "部署、登录、频道与机器人、挂载、升级", "en": "Deploy, sign-in, channel and bots, mount, upgrade" },
     "pages": [
       { "id": "deployment", "label": { "zh": "部署", "en": "Deployment" } },
@@ -105,6 +106,15 @@
       },
 
       { "kind": "group", "key": "g_svc", "label": { "zh": "服务", "en": "Service" }, "page": "deployment" },
+      {
+        "kind": "field",
+        "key": "follow_app",
+        "label": { "zh": "随软件启停", "en": "Start & stop with RCGUI" },
+        "field": "bool",
+        "default": "false",
+        "page": "deployment"
+      },
+      { "kind": "hint", "key": "hint_follow_app", "label": { "zh": "随软件启停说明", "en": "About start & stop with RCGUI" }, "text": { "zh": "开启后 teldrive 与便携数据库随 RCGUI 一起启动、一起退出。改动立即保存，对正在运行的服务要点一次「停止」再「启动」才生效", "en": "When on, teldrive and its portable database start and exit together with RCGUI. The change is saved immediately; for a running service press Stop and then Start to apply it" }, "page": "deployment" },
       {
         "kind": "action",
         "key": "start",
