@@ -225,6 +225,8 @@ function run(action, opt = {}) {
         // 等便携库端口的有界轮询（升级流程里 pg_port_wait_need 发的那个脚本）：
         // 只有它带 PG_READY / PG_TIMEOUT。
         if (script.includes('PG_READY')) {
+          // 宿主超时把 proc.run 杀掉：只有 _error，没有 stdout（真实宿主就是这个形状）。
+          if (opt.pgWaitError) return { _error: 'proc.run timed out after 30000ms' };
           if (opt.pgWaitFails) {
             return { code: 1, stdout: 'PG_TIMEOUT', stderr: '' };
           }
@@ -1032,6 +1034,27 @@ test(
   },
 );
 test(
+  'upgrade reports the host error when the pg wait is killed by the timeout',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    pgWaitError: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    assert.equal(r.body.lamp, 'err');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert.equal(r.body.toast?.level, 'err');
+    // 宿主超时杀掉 proc.run 时只有 `_error`：原因必须带上它，不能是空串。
+    assert(r.body.toast.message.includes('timed out'), 'the host error must be the reason: ' + r.body.status);
+    assert(!r.body.status.includes('{0}'), 'no placeholder may be left: ' + r.body.status);
+    assert.equal(tdStarts(r).length, 0, 'no point starting teldrive without a database');
+    assert.equal(r.kv._state.pgproc, null, 'the started database must be stopped');
+    assert.equal(r.kv._state.version, '2.0.14');
+  },
+);
+test(
   'upgrade running portable reuses the open database',
   'update',
   { mode: 'portable', follow: 'true', open: true, owned: true, pg: true },
@@ -1058,7 +1081,7 @@ test(
   },
 );
 test(
-  'upgrade restarts through a verified pid stop and still stops the temp pg',
+  'upgrade rollback keeps the temp database running for the old version',
   'update',
   {
     mode: 'portable',
@@ -1068,7 +1091,7 @@ test(
     saved: { proc: { pid: 4242 }, pgproc: null, version: '2.0.14' },
   },
   (r) => {
-    // 最坏路径：pid 核验停服 + 临时起库 + 回滚 + 停库。
+    // 最坏路径：pid 核验停服 + 临时起库 + 回滚。
     assert(r.round <= 16, 'took ' + r.round + ' rounds');
     assert(
       r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
@@ -1076,9 +1099,23 @@ test(
     );
     assert.equal(r.body.toast?.level, 'err');
     assert.equal(r.body.values.cur_version, '2.0.14');
-    // 为健康检查临时起的库同样不许泄漏。
+    // 升级前服务在跑、只是库端口探测没通：临时补起的库是回滚后拉起旧版 teldrive 的
+    // 唯一依靠，回滚期间绝不能停掉它。
     assert.equal(pgStarts(r).length, 1, 'the temp database must have started once');
-    assert.equal(r.kv._state.pgproc, null, 'the temp database must be stopped');
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.stop' && String(c.params.handle).startsWith('pg')),
+      'the database must stay up for the rolled-back old version',
+    );
+    // 旧版被重新拉起（新版一次 + 回滚重启旧版一次），句柄与 pid 写回 proc。
+    assert.equal(tdStarts(r).length, 2, 'the old version must be restarted after rollback');
+    assert(r.kv._state.proc?.handle, 'the restarted old process must keep its handle');
+    assert(r.kv._state.proc.pid > 0, 'the restarted old process must keep its pid');
+    // 临时库的句柄与 pid 写回 pgproc，之后点「停止」还收得掉它。
+    assert(
+      String(r.kv._state.pgproc?.handle || '').startsWith('pg#'),
+      'the live database handle must be kept',
+    );
+    assert(r.kv._state.pgproc.pid > 0, 'the live database pid must be kept');
   },
 );
 console.log({ passed, failures });

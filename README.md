@@ -101,12 +101,12 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.3.zip，并打印 zip �
 4. 复制成 `bin\teldrive.new.exe`，再算一次它的 sha256，必须与第 3 步那个相同。这里比的是「解包出来的」和「复制到位的」两个 exe；安装包的 sha256 只在第 2 步跟校验文件比。
 5. 把当前的 `bin\teldrive.exe` 备份成 `bin\teldrive.exe.bak`。
 6. 停掉**本插件这一次启动的** teldrive：句柄还在就交给宿主停；句柄随 RCGUI 重启丢了（kv 里还留着上次记下的 pid）则先用 `Get-CimInstance` 核对映像路径，只结束确实是本插件 `teldrive.exe` 的那个 pid，再复探端口确认已经关掉。两样都没有才拒绝，见下面第二条硬规矩。
-7. 便携数据库是停着的话（点过「停止」，它会把 teldrive 和 `postgres.exe` 一起停掉），先把库临时拉起来再继续：`proc.start` 起 `postgres.exe`（`keep_on_exit=false`），再用一次 PowerShell 有界 TCP 轮询等 5432 真的能连上（最多 15 次 × 500ms，输出 `PG_READY`）。库起不来或端口一直等不到就带着「没能临时拉起便携 PostgreSQL」回滚，绝不把新版起在一个连不上库的环境里陪跑。库本来就开着（升级前服务在跑）就完全跳过这一步，绝不重复起第二个 postgres。
+7. 便携数据库是停着的话（点过「停止」，它会把 teldrive 和 `postgres.exe` 一起停掉），先把库临时拉起来再继续：`proc.start` 起 `postgres.exe`（`keep_on_exit=false`），再用一次 PowerShell 有界 TCP 轮询等 5432 真的能连上（最多 15 次，每次用 `ConnectAsync` 最多等 500ms、间隔 500ms，输出 `PG_READY` / `PG_TIMEOUT`，整体 `timeout_ms` 30 秒）。为什么不用同步 `Connect`：Windows 上连一个没在监听的本地端口要重试 ~2.2 秒才失败，15 次会超过宿主的超时、回来的只有一句 `_error`。库起不来或端口一直等不到就带着「没能临时拉起便携 PostgreSQL」回滚，绝不把新版起在一个连不上库的环境里陪跑。库本来就开着（升级前服务在跑）就完全跳过这一步，绝不重复起第二个 postgres。
 8. 把 `teldrive.new.exe` 覆盖到 `bin\teldrive.exe`，用原来的参数（`run --config <数据目录>\config.yaml`）重新启动。启动后先问一次 `proc.status`，确认这个句柄对应的进程还活着；宿主没给句柄就直接报错说明现状，且不回滚 —— 那时 exe 已是新版，回滚会再起一份旧进程抢同一个端口。
 9. 在一次调用里轮询 `http://127.0.0.1:<端口>/health/ready`：最多 20 次、每次间隔 1.5 秒、单次请求 4 秒超时。200 才算成功，然后清掉 zip、解压目录、`teldrive.new.exe` 与 `teldrive.exe.bak`。
 10. 升级前是停着的，健康检查通过后再停回去（先停 teldrive、再停临时拉起的便携库），并告诉你"已升级、服务仍按原来的停止状态"。
 
-任何一步失败都会拆开做回滚：先停掉这次启动的进程（和这次临时拉起的便携库），再把 `.bak` 复制回 `bin\teldrive.exe`，最后按升级前的状态决定要不要用原参数重启。回滚的每一步都看结果：`proc.stop` 回 `stopped:false` 也算没停成功，那就不会去覆盖一个还在运行的 exe；复制回去之后要重算 sha256，跟备份对不上就报「备份是 A、恢复后是 B」。哪一步没成功就照实说"没恢复成功、需要手动处理"，不会只写一句"已回滚"。真的重启成功了，新进程的句柄和 `pid` 都会写回 kv —— 否则用户下次点停止，插件认不出这个进程。回滚一律弹红色 toast，`cur_version` / `deployed_version` 回填升级前的真实版本、`latest_version` 才是新版，并且**不清空** `upd`、返回 `enabled:{check_update:true,update:true}`，看清原因后可以直接再点一次升级。临时库要是停不掉，句柄会留在 `pgproc` 里，点「停止」还收得掉它。`pgdata\`、`config.yaml`、session、机器人 token 全程不碰。
+任何一步失败都会拆开做回滚：先停掉这次启动的进程，再把 `.bak` 复制回 `bin\teldrive.exe`，最后按升级前的状态决定要不要用原参数重启。**升级前服务本来就在跑、只是库端口探测没通时，临时补起的库在回滚期间要留着**——`rb_start` 重启旧版就靠它，停掉的话旧版一起来就 `5432 connection refused` 退出、回滚直接失败；这时库的句柄与 pid 会写回 `pgproc`（`proc_state(&handle, pid)`，与部署流程的 `pgproc` 结构一致），之后点「停止」还收得掉它。升级前服务是停的，回滚才会把临时库一并停掉。回滚的每一步都看结果：`proc.stop` 回 `stopped:false` 也算没停成功，那就不会去覆盖一个还在运行的 exe；复制回去之后要重算 sha256，跟备份对不上就报「备份是 A、恢复后是 B」。哪一步没成功就照实说"没恢复成功、需要手动处理"，不会只写一句"已回滚"。真的重启成功了，新进程的句柄和 `pid` 都会写回 kv —— 否则用户下次点停止，插件认不出这个进程。回滚一律弹红色 toast，`cur_version` / `deployed_version` 回填升级前的真实版本、`latest_version` 才是新版，并且**不清空** `upd`、返回 `enabled:{check_update:true,update:true}`，看清原因后可以直接再点一次升级。临时库要是停不掉，句柄与 pid 会留在 `pgproc` 里，点「停止」还收得掉它。`pgdata\`、`config.yaml`、session、机器人 token 全程不碰。
 
 三条硬规矩：
 

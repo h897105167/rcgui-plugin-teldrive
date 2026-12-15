@@ -1749,15 +1749,23 @@ pub(crate) fn pg_start_need(key: &str, p: &Paths, pg_port: u16, keep: bool) -> V
 /// 「等便携库的端口真的通」的 `proc.run` 脚本。
 ///
 /// 用 `@@PORT@@` 占位而不是 `format!`：脚本里全是 PowerShell 的 `{}` 与 `$`。
-/// 一次调用里做有界轮询（最多 15 次 × 500ms），连上就输出 `PG_READY` 并退出 0，
-/// 超时输出 `PG_TIMEOUT` 并退出 1 —— 升级流程只看这两行，不做无限等待。
+/// 一次调用里做有界轮询（最多 15 次，每次最多等 500ms、间隔 500ms），连上就输出
+/// `PG_READY` 并退出 0，超时输出 `PG_TIMEOUT` 并退出 1 —— 升级流程只看这两行。
+///
+/// 这里**不能用同步的 `TcpClient.Connect`**：Windows 上连一个没在监听的本地端口，
+/// 回环 SYN 要重试约 2.2 秒才返回失败（实测 2276ms）。15 次 × (2.2s + 0.5s) ≈ 40s，
+/// 会先被宿主的 `timeout_ms` 杀掉，回来的是一句 `_error`，永远走不到 `PG_TIMEOUT`。
+/// 改成 `ConnectAsync` + `Wait(500)`：每次尝试严格有界，最坏 15 × 1s ≈ 15s，稳在
+/// 下面的 30s 预算内。
 const PG_WAIT_SCRIPT: &str = r#"$ok = '0'
 for ($i = 0; $i -lt 15; $i++) {
+  $c = $null
   try {
     $c = New-Object Net.Sockets.TcpClient
-    $c.Connect('127.0.0.1', @@PORT@@)
-    if ($c.Connected) { $c.Close(); $ok = '1'; break }
+    $t = $c.ConnectAsync('127.0.0.1', @@PORT@@)
+    if ($t.Wait(500) -and $c.Connected) { $ok = '1'; break }
   } catch { }
+  finally { if ($c -ne $null) { $c.Close() } }
   Start-Sleep -Milliseconds 500
 }
 if ($ok -eq '1') { 'PG_READY'; exit 0 } else { 'PG_TIMEOUT'; exit 1 }
@@ -1780,7 +1788,9 @@ pub(crate) fn pg_port_wait_need(pg_port: u16) -> Value {
                 "-Command",
                 script,
             ],
-            "timeout_ms": 20000,
+            // 脚本自己最坏 ~15s 就退出；这里给 30s 留足 PowerShell 启动与余量，
+            // 别让宿主的超时抢在脚本输出 PG_TIMEOUT 之前把它杀掉。
+            "timeout_ms": 30000,
         }),
     )
 }
