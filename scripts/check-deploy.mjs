@@ -123,13 +123,18 @@ function run(action, opt = {}) {
       '"\r\nlogging:\r\n  log-level: info\r\n';
   const calls = [],
     starts = [],
-    live = new Set(opt.owned ? ['teldrive#1'] : []);
+    live = new Set([
+      ...(opt.owned ? ['teldrive#1'] : []),
+      ...(opt.ownedPg ? ['pg#1'] : []),
+    ]);
   let state = null,
     provided = null,
     retries = 0,
     pg = !!opt.pg,
     server = !!opt.open,
-    pgDelay = opt.pgDelay ?? 0;
+    pgDelay = opt.pgDelay ?? 0,
+    // 进程已经退掉、端口还没释放的探测次数（Windows 上 taskkill 之后有滞后）。
+    portLag = opt.portLag ?? 0;
   const answer = ({ cap, key: k, params: p }) => {
     switch (cap) {
       case 'kv.get_all':
@@ -155,6 +160,11 @@ function run(action, opt = {}) {
         };
       }
       case 'net.port_open':
+        // 进程已经不在、端口还没释放时，头几次探测仍报「开着」。
+        if (+p.port !== +form.pg_port && !server && portLag > 0) {
+          portLag--;
+          return { open: true };
+        }
         return { open: +p.port === +form.pg_port ? pg && pgDelay-- <= 0 : server };
       case 'http.download':
         return { path: p.dest, sha256: sum, bytes: 111 };
@@ -182,12 +192,25 @@ function run(action, opt = {}) {
           return { code: 0, stdout: opt.version ?? 'teldrive 2.0.14\n- commit: 1a2b3c4\n', stderr: '' };
         }
         const script = JSON.stringify(p.args || []);
+        // 兜底脚本按段处理：带 TD= 才停 teldrive，带 PG= 才停便携库。一刀切同时
+        // 关两个会掩盖「只停了一侧」的缺陷。
         if (script.includes('TD=') || script.includes('PG=')) {
-          // 兜底停服脚本：路径核验命中才真的杀掉，SKIP 表示端口被外部程序占着。
-          if (opt.killSkip) return { code: 0, stdout: 'TD=SKIP\nPG=SKIP', stderr: '' };
-          server = false;
-          pg = false;
-          return { code: 0, stdout: 'TD=KILLED 6260\nPG=KILLED 5764', stderr: '' };
+          const out = [];
+          if (script.includes('TD=')) {
+            if (opt.killSkip) out.push('TD=SKIP');
+            else {
+              server = false;
+              out.push('TD=KILLED 6260');
+            }
+          }
+          if (script.includes('PG=')) {
+            if (opt.killSkip) out.push('PG=SKIP');
+            else {
+              pg = false;
+              out.push('PG=KILLED 5764');
+            }
+          }
+          return { code: 0, stdout: out.join('\n'), stderr: '' };
         }
         if (script.includes('taskkill')) {
           // 单 pid 核验停服（升级流程）：只在那个 pid 的映像路径确实是本插件的
@@ -219,8 +242,13 @@ function run(action, opt = {}) {
         // 句柄随 RCGUI 重启失效时宿主给 {stopped:false}（或直接报错），进程还在跑。
         if (opt.stopError) return { _error: 'no such handle' };
         if (opt.staleHandle) return { stopped: false };
+        // 按句柄区分停的是谁：teldrive 的句柄只关服务端口，便携库的句柄只关库端口。
+        // 一刀切同时关两个会掩盖单侧漏停的缺陷。
         const stopped = live.delete(p.handle);
-        if (stopped) server = false;
+        if (stopped) {
+          if (String(p.handle).startsWith('pg')) pg = false;
+          else server = false;
+        }
         return { stopped };
       }
       case 'proc.status':
@@ -786,6 +814,78 @@ test('stop without a deployment root asks for a path', 'stop', { empty: true, fr
     'nothing may be touched without a root',
   );
 });
+test(
+  'stop still stops a portable database that has no handle',
+  'stop',
+  { mode: 'portable', open: true, owned: true, pg: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 }, pgproc: null } },
+  (r) => {
+    // 场景 A：便携库没有句柄。只停 teldrive 就报「已停止」会把 postgres.exe 漏掉。
+    const scripts = r.calls
+      .filter((c) => c.cap === 'proc.run')
+      .map((c) => JSON.stringify(c.params));
+    const pgScript = scripts.find((s) => s.includes('PG='));
+    assert(pgScript, 'the portable database must be stopped by the fallback');
+    assert(!pgScript.includes('TD='), 'teldrive was already stopped by its handle');
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert.equal(r.kv._state.pgproc, null, 'the dead pgproc entry must be cleared');
+    // 顺序：先交给宿主停 teldrive，再发兜底脚本停库。
+    const iStop = r.calls.findIndex((c) => c.cap === 'proc.stop');
+    const iRun = r.calls.findIndex((c) => c.cap === 'proc.run');
+    assert(iStop >= 0 && iRun > iStop, 'teldrive must be stopped first: ' + r.log.join(' '));
+    assert(r.round <= 6, 'stop must stay inside 6 rounds, took ' + r.round);
+  },
+);
+test(
+  'stop with only a database handle still stops teldrive',
+  'stop',
+  { mode: 'portable', open: true, ownedPg: true, pg: true, saved: { proc: null, pgproc: { handle: 'pg#1', pid: 5764 } } },
+  (r) => {
+    // 场景 B：proc 是 null、pgproc 非空。旧逻辑先单独停库、再看 8080 仍开，
+    // 于是原样复现「找不到该进程的句柄」。
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    const scripts = r.calls
+      .filter((c) => c.cap === 'proc.run')
+      .map((c) => JSON.stringify(c.params));
+    const both = scripts.find((s) => s.includes('TD=') && s.includes('PG='));
+    assert(both, 'one script must stop teldrive first and the database second');
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.stop'),
+      'no lone database stop may run while teldrive has no handle',
+    );
+    assert.equal(r.kv._state.proc, null);
+    assert.equal(r.kv._state.pgproc, null);
+  },
+);
+test(
+  'stop keeps the portable database out of it with an external database',
+  'stop',
+  { mode: 'existing', open: true, staleHandle: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    const scripts = r.calls
+      .filter((c) => c.cap === 'proc.run')
+      .map((c) => JSON.stringify(c.params));
+    assert(
+      scripts.some((s) => s.includes('TD=')),
+      'teldrive must still be stopped',
+    );
+    assert(
+      !scripts.some((s) => s.includes('PG=')),
+      'an external database is not ours to stop',
+    );
+  },
+);
+test(
+  'the worst case stop path takes six rounds and still succeeds',
+  'stop',
+  { open: true, staleHandle: true, portLag: 1, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    // 旧句柄失效 + 回退兜底脚本 + 端口滞后触发 1 次重试 = 6 轮。
+    assert.equal(r.round, 6, 'the worst path is 6 rounds, took ' + r.round);
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert.equal(r.kv._state.proc, null);
+  },
+);
 test(
   'proxy change restarts through the verified path stop when the handle is gone',
   'proxy_apply',

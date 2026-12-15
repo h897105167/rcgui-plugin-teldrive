@@ -110,7 +110,7 @@ Get-CimInstance Win32_Process -Filter "Name='teldrive.exe'" -ErrorAction Silentl
     }
   }
 }
-foreach ($procId in $hit) { taskkill.exe /PID $procId /T /F | Out-Null }
+foreach ($procId in $hit) { taskkill.exe /PID $procId /T /F *> $null }
 if ($hit.Count -gt 0) { 'TD=KILLED ' + ($hit -join ',') } else { 'TD=SKIP' }
 "#;
 
@@ -138,7 +138,7 @@ Get-CimInstance Win32_Process -Filter "Name='postgres.exe'" -ErrorAction Silentl
     if ($hit -notcontains [int]$_.ProcessId) { $hit += [int]$_.ProcessId }
   }
 }
-foreach ($procId in $hit) { taskkill.exe /PID $procId /T /F | Out-Null }
+foreach ($procId in $hit) { taskkill.exe /PID $procId /T /F *> $null }
 if ($hit.Count -gt 0) { 'PG=KILLED ' + ($hit -join ',') } else { 'PG=SKIP' }
 "#;
 
@@ -642,6 +642,9 @@ mod tests {
         stop_errors: bool,
         /// 兜底脚本能不能命中本插件路径的进程。false = 端口被外部程序占着。
         fallback_hits: bool,
+        /// 进程已经退掉、端口却还没释放的探测次数（Windows 上 `taskkill` 之后
+        /// 有几十毫秒的滞后）。用来覆盖「回退 + 1 次端口重试」的 6 轮最坏路径。
+        port_lag: u64,
         /// 每次 `proc.run` 的脚本/参数，用来断言兜底真的发了、且只认本插件路径。
         runs: Vec<String>,
         keep: Vec<bool>,
@@ -670,6 +673,7 @@ mod tests {
                 stop_ok: true,
                 stop_errors: false,
                 fallback_hits: true,
+                port_lag: 0,
                 runs: Vec::new(),
                 keep: Vec::new(),
                 calls: Vec::new(),
@@ -715,7 +719,16 @@ mod tests {
                 }
                 "net.port_open" => {
                     let port = p.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
-                    json!({ "open": if port == 5433 { self.pg_running } else { self.running } })
+                    if port == 5433 {
+                        json!({ "open": self.pg_running })
+                    } else {
+                        // 进程已经不在、端口还没释放时，头几次探测仍报「开着」。
+                        if !self.running && self.port_lag > 0 {
+                            self.port_lag -= 1;
+                            return json!({ "open": true });
+                        }
+                        json!({ "open": self.running })
+                    }
                 }
                 "proc.start" => {
                     let program = s(p.get("program"));
@@ -737,32 +750,48 @@ mod tests {
                 "proc.status" => json!({ "running": self.running, "pid": 12 }),
                 "proc.stop" => {
                     if self.stop_errors {
-                        json!({ "_error": "找不到该进程的句柄" })
-                    } else if self.stop_ok {
-                        self.running = false;
-                        self.pg_running = false;
-                        json!({ "stopped": true })
-                    } else {
-                        // 句柄失效：进程还在跑，宿主已经管不到它了。
-                        json!({ "stopped": false })
+                        return json!({ "_error": "找不到该进程的句柄" });
                     }
+                    if !self.stop_ok {
+                        // 句柄失效：进程还在跑，宿主已经管不到它了。
+                        return json!({ "stopped": false });
+                    }
+                    // 按句柄区分停的是谁：teldrive 的句柄只关服务端口，便携库的
+                    // 句柄只关库端口。一刀切同时关两个会掩盖单侧漏停的缺陷。
+                    if s(p.get("handle")).starts_with("pg") {
+                        self.pg_running = false;
+                    } else {
+                        self.running = false;
+                    }
+                    json!({ "stopped": true })
                 }
                 "env.info" => json!({ "arch": "x86_64", "data_dir": "C:\\data" }),
                 "proc.run" => {
                     let text = format!("{p}");
                     self.runs.push(text.clone());
-                    // 兜底脚本：命中就说明那些进程已经被 taskkill 掉，端口随之释放。
+                    // 兜底脚本：脚本里带了哪一段就只关哪一侧，命中才真的关掉。
+                    // 也顺便记下脚本是否真的包含 TD= / PG=，用例据此断言范围。
+                    let is_td = text.contains("TD=");
+                    let is_pg = text.contains("PG=");
                     if text.contains("ExecutablePath") && text.contains("taskkill") {
-                        if self.fallback_hits {
-                            self.running = false;
-                            self.pg_running = false;
-                            return json!({
-                                "code": 0,
-                                "stdout": "TD=KILLED 6260\nPG=KILLED 5764",
-                                "stderr": ""
-                            });
+                        let mut out = String::new();
+                        if is_td {
+                            if self.fallback_hits {
+                                self.running = false;
+                                out.push_str("TD=KILLED 6260\n");
+                            } else {
+                                out.push_str("TD=SKIP\n");
+                            }
                         }
-                        return json!({ "code": 0, "stdout": "TD=SKIP\nPG=SKIP", "stderr": "" });
+                        if is_pg {
+                            if self.fallback_hits {
+                                self.pg_running = false;
+                                out.push_str("PG=KILLED 5764\n");
+                            } else {
+                                out.push_str("PG=SKIP\n");
+                            }
+                        }
+                        return json!({ "code": 0, "stdout": out, "stderr": "" });
                     }
                     json!({ "code": 0, "stdout": self.version_out, "stderr": "" })
                 }
@@ -1112,6 +1141,16 @@ mod tests {
         );
     }
 
+    /// 最后一条兜底脚本（同一动作可能发不止一条）。
+    fn last_script(f: &Fake) -> String {
+        f.runs
+            .iter()
+            .rev()
+            .find(|r| r.contains("taskkill"))
+            .cloned()
+            .expect("兜底脚本没有发出去")
+    }
+
     #[test]
     fn a_live_handle_stops_the_service_without_the_powershell_fallback() {
         let mut f = running_fake();
@@ -1151,6 +1190,86 @@ mod tests {
         assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("ok"));
         assert_eq!(f.kv_state_after(&out)["proc"], Value::Null);
         assert!(!f.running, "兜底脚本跑完端口该关了");
+    }
+
+    #[test]
+    fn a_portable_database_without_a_handle_is_still_stopped() {
+        // 场景 A：便携库没有句柄（proxy_apply / update 重启时复用了已在跑的库），
+        // teldrive 句柄有效。旧逻辑在这里会因为 pgh 为空把 pg_ok 判成 true，
+        // 直接报「已停止」而把 postgres.exe 漏在后台。
+        let mut f = running_fake();
+        f.kv["pgproc"] = Value::Null;
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        let script = last_script(&f);
+        assert!(
+            !script.contains("TD="),
+            "teldrive 已经用句柄停掉了，兜底脚本不该再停它: {script}"
+        );
+        assert!(
+            script.contains("PG="),
+            "便携库没有句柄，必须走兜底脚本停它: {script}"
+        );
+        assert!(!f.pg_running, "便携库必须真的被停掉");
+        assert!(!f.running);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("ok"));
+        assert_eq!(f.kv_state_after(&out)["pgproc"], Value::Null);
+        // 顺序：先交给宿主停 teldrive，再发兜底脚本停库。
+        let first_stop = f.calls.iter().position(|c| c == "proc.stop");
+        let first_run = f.calls.iter().position(|c| c == "proc.run");
+        assert!(first_stop < first_run, "顺序不对: {:?}", f.calls);
+    }
+
+    #[test]
+    fn a_portable_database_handle_without_teldrive_never_leaves_the_port_open() {
+        // 场景 B：proc 是 null、pgproc 非空（启动失败后留下的库句柄）。旧逻辑
+        // 会先单独停库、再看 8080 仍开着，于是原样复现「找不到句柄」的报错。
+        let mut f = running_fake();
+        f.kv["proc"] = Value::Null;
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        let script = last_script(&f);
+        assert!(
+            script.contains("TD=") && script.contains("PG="),
+            "没有 teldrive 句柄时必须一条脚本里先停它再停库: {script}"
+        );
+        assert!(
+            !f.calls.iter().any(|c| c == "proc.stop"),
+            "没有 teldrive 句柄就不该先单独去停库: {:?}",
+            f.calls
+        );
+        assert!(!f.running && !f.pg_running, "两个都得停掉");
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("ok"));
+        let st = f.kv_state_after(&out);
+        assert_eq!(st["proc"], Value::Null);
+        assert_eq!(st["pgproc"], Value::Null);
+    }
+
+    #[test]
+    fn an_external_database_is_never_touched_by_the_fallback() {
+        // 用外部数据库时既不该停库，也不该在脚本里带 PG 那一段。
+        let mut f = running_fake();
+        f.kv["mode"] = json!("existing");
+        f.kv["pgproc"] = json!({ "handle": "pg#1", "pid": 5764 });
+        let out = drive(&mut f, "stop", json!({}));
+        assert!(
+            f.runs.is_empty(),
+            "两个句柄都有效时不该跑兜底脚本: {:?}",
+            f.runs
+        );
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok")
+        );
+
+        // 句柄失效时才回退，且只停 teldrive。
+        let mut g = running_fake();
+        g.kv["mode"] = json!("existing");
+        g.stop_ok = false;
+        drive(&mut g, "stop", json!({}));
+        let script = last_script(&g);
+        assert!(script.contains("TD="), "{script}");
+        assert!(!script.contains("PG="), "外部数据库不归插件管: {script}");
     }
 
     #[test]
@@ -1251,12 +1370,38 @@ mod tests {
 
     #[test]
     fn the_stop_state_machine_stays_inside_six_rounds() {
-        // 最坏路径：旧句柄 + 回退 + 一次端口重试，总共 5 轮，远低于 16 轮预算。
+        // 最坏路径：旧句柄失效 + 回退兜底脚本 + 端口滞后触发 1 次重试 = 6 轮。
+        // 让端口在进程退掉后再多报两次「开着」，才会真的走进 tries 0 -> 1 那一轮。
         let mut f = running_fake();
         f.stop_ok = false;
+        f.port_lag = 1;
         let out = drive(&mut f, "stop", json!({}));
         assert!(out.get("state").is_none(), "收尾那一轮不该再要能力: {out}");
+        assert_eq!(f.rounds, 6, "最坏路径应当正好 6 轮");
         assert!(f.rounds <= 6, "停止最多 6 轮，实际 {}", f.rounds);
+        // 重试之后端口确实关了，结论仍然是成功。
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok")
+        );
+        assert!(
+            f.calls.iter().filter(|c| *c == "net.port_open").count() >= 3,
+            "必须真的重试过端口: {:?}",
+            f.calls
+        );
+    }
+
+    #[test]
+    fn the_worst_case_still_refuses_to_claim_success() {
+        // 同样 6 轮的最坏路径，但端口始终被外部程序占着：结论必须是失败。
+        let mut f = running_fake();
+        f.stop_ok = false;
+        f.fallback_hits = false;
+        f.port_lag = 0;
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        assert!(f.rounds <= 6, "停止最多 6 轮，实际 {}", f.rounds);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("err"));
     }
 }
 
@@ -1630,9 +1775,9 @@ pub fn on_stop(id: u64, rq: &Rq) -> Value {
             vec![need_item("kv.get_all", "kv", json!({}))],
         ),
 
-        // 有句柄就先交给宿主停；没有句柄（RCGUI 重启过、或者上一版把 proc 清成了
-        // null）就只能按本插件路径核验着停，否则这里会直接报「找不到句柄」——
-        // 明明进程就是本插件自己起的。
+        // 有 teldrive 句柄就先交给宿主停；没有句柄（RCGUI 重启过、或者上一版把
+        // proc 清成了 null）就只能按本插件路径核验着停，否则这里会直接报
+        // 「找不到句柄」—— 明明进程就是本插件自己起的。
         "go" => {
             let kv = got(&rq.provided, "kv");
             let (p, port) = ctx(&kv);
@@ -1640,21 +1785,26 @@ pub fn on_stop(id: u64, rq: &Rq) -> Value {
                 return fail(id, &t("deploy.need_path"));
             }
             let h = handle_of(&kv);
-            let pgh = pg_handle_of(&kv);
-            let mut list = Vec::new();
-            if !h.is_empty() {
-                list.push(need_item("proc.stop", "stop", json!({ "handle": h })));
-            }
-            if !pgh.is_empty() {
-                list.push(need_item("proc.stop", "pgstop", json!({ "handle": pgh })));
-            }
-            if list.is_empty() {
-                // 一个句柄都没有：直接兜底停服，别再拿空句柄去问宿主。
+            // 便携库才有句柄；用外部数据库时既没有也不该去停。
+            let pg_portable = uses_portable_db(&kv);
+            let pgh = if pg_portable {
+                pg_handle_of(&kv)
+            } else {
+                String::new()
+            };
+            // 没有 teldrive 句柄时绝不先单独停库：那样 8080 还开着，下一轮复核
+            // 就会如实报「端口被占用」，而这其实是插件自己没停 teldrive。一条
+            // 脚本里先 teldrive 后便携库，顺序和依赖都不会反。
+            if h.is_empty() {
                 return need(
                     id,
                     json!({ "step": "after_fallback", "kv": kv, "port": port, "tries": 0 }),
-                    vec![stop_all_fallback_need(&kv, &p, true, uses_portable_db(&kv))],
+                    vec![stop_all_fallback_need(&kv, &p, true, pg_portable)],
                 );
+            }
+            let mut list = vec![need_item("proc.stop", "stop", json!({ "handle": h }))];
+            if !pgh.is_empty() {
+                list.push(need_item("proc.stop", "pgstop", json!({ "handle": pgh })));
             }
             need(
                 id,
@@ -1664,22 +1814,35 @@ pub fn on_stop(id: u64, rq: &Rq) -> Value {
         }
 
         // 句柄失效（RCGUI 重启后旧 handle 查不到）时自动回退到路径核验停服；
-        // 全部句柄都真的停掉了才跳过 PowerShell，直接去复核端口。
+        // 两侧都真的停掉了才跳过 PowerShell，直接去复核端口。
+        //
+        // 便携库这一侧没有句柄也算「没停完」：它可能是本插件上一个会话起的
+        // （例如重启 teldrive 时复用了已在跑的库），只有按路径扫一遍才能确认
+        // 它真的不在。漏掉这一条就会留下一个没人管的 postgres.exe。
         "after_handle" => {
             let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
             let (p, port) = ctx(&kv);
             let h = handle_of(&kv);
-            let pgh = pg_handle_of(&kv);
-            let td_ok = h.is_empty() || stopped_of(&rq.provided, "stop");
-            let pg_ok =
-                !uses_portable_db(&kv) || pgh.is_empty() || stopped_of(&rq.provided, "pgstop");
+            let pg_portable = uses_portable_db(&kv);
+            let pgh = if pg_portable {
+                pg_handle_of(&kv)
+            } else {
+                String::new()
+            };
+            let td_ok = !h.is_empty() && stopped_of(&rq.provided, "stop");
+            let pg_ok = !pg_portable || (!pgh.is_empty() && stopped_of(&rq.provided, "pgstop"));
             if td_ok && pg_ok {
                 return probe_need(id, &kv, port, 0);
             }
             need(
                 id,
                 json!({ "step": "after_fallback", "kv": kv, "port": port, "tries": 0 }),
-                vec![stop_all_fallback_need(&kv, &p, !td_ok, !pg_ok)],
+                vec![stop_all_fallback_need(
+                    &kv,
+                    &p,
+                    !td_ok,
+                    pg_portable && !pg_ok,
+                )],
             )
         }
 

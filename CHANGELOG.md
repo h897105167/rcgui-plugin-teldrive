@@ -46,7 +46,9 @@
 **「停止」按钮：句柄失效不再等于停不掉**
 
 - 修掉「点停止弹『找不到该进程的句柄（可能由外部启动），请手动结束占用端口 8080 的进程』、进程却还在跑」的根因：旧代码里 `if !h.is_empty() { proc.stop } else if tpid > 0 { kill }` 的第二个分支永远走不到（启动时句柄和 pid 总是一起写），而 `report` 步不看 `proc.stop` 的结果、也不探端口，直接把 `proc`/`pgproc` 清空并报「teldrive 已停止」—— 于是下一次点停止时句柄、pid 全空，只剩那句报错。
-- `on_stop` 重写成 4 步状态机（`go` → `after_handle` → `after_fallback` → `verify`，最坏 5 轮）：有句柄先交给宿主停；`stopped != true` 或句柄报错时自动回退到按路径核验的兜底停服；没有句柄（如 `proc: null`）直接走兜底停服，不再拿空句柄去问宿主。
+- `on_stop` 重写成 4 步状态机（`go` → `after_handle` → `after_fallback` → `verify`，最坏 6 轮）：有 teldrive 句柄先交给宿主停；`stopped != true` 或句柄报错时自动回退到按路径核验的兜底停服；没有 teldrive 句柄（如 `proc: null`）直接走兜底停服，不再拿空句柄去问宿主。
+- 单侧缺句柄（mixed-handle）不再漏停：`mode == "portable"` 且 `pgproc == null` 时，句柄只停得掉 teldrive，收尾会再补一条只含 `PG=` 的兜底脚本停便携库（旧写法把 `pgh.is_empty()` 当成「已停」，会留下一个没人管的 `postgres.exe`）；`proc == null` 而 `pgproc` 非空时不再先单独停库——那会让 8080 继续开着、下一轮照实报「端口被占用」，而是同一条脚本里先停 teldrive 再停便携库。
+- 外部数据库（`mode == "existing"`）既不发 `PG=` 段，也不会去碰别人的 PostgreSQL。
 - 新增 `stop_teldrive_fallback_need` / `stop_all_fallback_need`：一条 PowerShell 里先按 `tpid` 核验 `ExecutablePath == <数据目录>\bin\teldrive.exe`，再扫同路径且命令行空或含 `config.yaml` 的进程（排除 `teldrive.exe version` 这类短命探测），逐个 `taskkill /PID … /T /F`；便携库则先 `pg_ctl.exe -D pgdata stop -m fast -t 8`，再清理仍属于 `<数据目录>\pg\pgsql\bin\postgres.exe` 的 postmaster 与 `--forkchild` 工作进程。别的目录、别的程序的同名进程一概不碰；`root` 为空时连脚本都不发。
 - `verify` 只认端口：确实关闭才清 `proc`（便携库也关闭时一并清 `pgproc`）并返回 `svc.stopped_toast` + `enabled:{start:true,stop:false}`；首次仍开着就 `ping -n 2` 后复探一次；重试后端口仍被占着则如实 `fail(svc.no_handle)`、清掉失效旧句柄、保留「停止」按钮，绝不谎报「已停止」。
 - `kill_need` 的路径改用 `cfg::ps_quote` 转义（数据目录可以带空格、单引号、`$`），`update.rs` 的 `KILLED`/`SKIP` 契约与「不按历史 pid 猜着杀」的红线不变。
@@ -56,7 +58,7 @@
 
 - 新部署的 teldrive 默认版本升到 2.0.19（官方 release 附 `teldrive_checksums.txt`）。
 - `ci.yml` 在打包校验之后新增 `node scripts/check-deploy.mjs`：用 CI 刚编出来的 wasm 真跑一遍 WASI 端到端，并上传 `dist/teldrive-*.zip`。
-- 单元测试 59 条（版本解析、零落盘检查、按 pid 核验停服、pid 保留、检查排序与 HTTP 状态、自动检测与 24h 节流 / 1h 退避，以及停止的：有效句柄、失效句柄回退、`proc` 全 null 兜底、外部占用端口拒绝谎报、已停止态幂等、6 轮预算），`check-deploy.mjs` 66 条场景（含「按 pid 停服 + 完整回滚」的 16 轮预算用例，与停止/代理重启的 10 条新用例）。
+- 单元测试 63 条（版本解析、零落盘检查、按 pid 核验停服、pid 保留、检查排序与 HTTP 状态、自动检测与 24h 节流 / 1h 退避，以及停止的：有效句柄、失效句柄回退、句柄报错回退、`proc`/`pgproc` 全 null 兜底、便携库缺句柄补停、只有库句柄时先停 teldrive、外部库不碰、外部占用端口拒绝谎报、已停止态幂等、最坏 6 轮预算），`check-deploy.mjs` 70 条场景（含「按 pid 停服 + 完整回滚」的 16 轮预算用例，与停止/代理重启的 14 条新用例）。
 
 ## 0.4.2
 
