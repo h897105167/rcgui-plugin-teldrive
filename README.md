@@ -44,7 +44,7 @@ cd scripts
 pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.2.zip，并打印 zip 的 sha256
 ```
 
-把打印出来的 id / 版本 / sha256 抄进本体仓库的 `plugins/manifest.json`。`sha256` 用 Release 正文里那一串：本地打出来的 zip 与 Release 里的 zip 三个条目（`config.json`、`main.wasm`、`check.sha256`）逐字节一致，但压缩时的时间戳不同，整包哈希对不上；宿主校验的是整包，必须照抄 Release 里那个。
+把打印出来的 id / 版本 / sha256 抄进本体仓库的 `plugins/manifest.json`。`sha256` 必须用 Release 正文里那一串：宿主校验的是整包，而本地打的 zip 与 CI 打的 zip 压缩时间戳不同，`main.wasm` 也不保证逐字节一致（构建环境不同），整包哈希必然对不上——以 Release 里那个为准。
 
 ```json
 {
