@@ -271,9 +271,7 @@ fn stop_all_script_sh(kv: &Value, p: &Paths, stop_td: bool, stop_pg: bool) -> St
     if stop_td {
         let exe = crate::cfg::sh_quote(&p.teldrive_exe());
         let pid = pid_of(kv, "proc").to_string();
-        let part = STOP_TD_SH
-            .replace("@@TD@@", &exe)
-            .replace("@@TPID@@", &pid);
+        let part = STOP_TD_SH.replace("@@TD@@", &exe).replace("@@TPID@@", &pid);
         out.push_str(&part);
     }
     if stop_pg {

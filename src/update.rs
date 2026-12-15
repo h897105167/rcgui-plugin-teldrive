@@ -942,7 +942,11 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 return fail(id, &f(&t("upd.unzip_fail"), &[&e]));
             }
             let unz = got(&rq.provided, "unz");
-            if unz.get("code").and_then(|v| v.as_i64()).is_some_and(|c| c != 0) {
+            if unz
+                .get("code")
+                .and_then(|v| v.as_i64())
+                .is_some_and(|c| c != 0)
+            {
                 return fail(id, &f(&t("upd.unzip_fail"), &[&s(unz.get("stderr"))]));
             }
             need(
@@ -2423,11 +2427,9 @@ mod tests {
         assert!(parse_release(&body, "amd64", false).unwrap().is_some());
         assert!(parse_release(&body, "arm64", false).unwrap().is_none());
 
-        let linux_body: Value = serde_json::from_str(&release_json(
-            "teldrive-9.9.9-linux-amd64.tar.gz",
-            "v9.9.9",
-        ))
-        .unwrap();
+        let linux_body: Value =
+            serde_json::from_str(&release_json("teldrive-9.9.9-linux-amd64.tar.gz", "v9.9.9"))
+                .unwrap();
         let rel = parse_release(&linux_body, "amd64", true).unwrap().unwrap();
         assert_eq!(rel.zip, "teldrive-9.9.9-linux-amd64.tar.gz");
         assert!(parse_release(&linux_body, "arm64", true).unwrap().is_none());

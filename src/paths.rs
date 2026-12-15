@@ -230,8 +230,14 @@ mod tests {
         let p = Paths::resolve("C:\\data", "");
         assert!(!p.unix);
         assert_eq!(p.root, "C:\\data\\plugins\\teldrive");
-        assert_eq!(p.teldrive_exe(), "C:\\data\\plugins\\teldrive\\bin\\teldrive.exe");
-        assert_eq!(p.rclone_exe(), "C:\\data\\plugins\\teldrive\\bin\\rclone.exe");
+        assert_eq!(
+            p.teldrive_exe(),
+            "C:\\data\\plugins\\teldrive\\bin\\teldrive.exe"
+        );
+        assert_eq!(
+            p.rclone_exe(),
+            "C:\\data\\plugins\\teldrive\\bin\\rclone.exe"
+        );
         assert_eq!(
             p.pg_exe(),
             "C:\\data\\plugins\\teldrive\\pg\\pgsql\\bin\\postgres.exe"
@@ -240,7 +246,10 @@ mod tests {
             p.secrets_script(),
             "C:\\data\\plugins\\teldrive\\scripts\\secrets.ps1"
         );
-        assert_eq!(p.pg_script(), "C:\\data\\plugins\\teldrive\\scripts\\pg.ps1");
+        assert_eq!(
+            p.pg_script(),
+            "C:\\data\\plugins\\teldrive\\scripts\\pg.ps1"
+        );
         assert_eq!(
             p.teldrive_stage(),
             "C:\\data\\plugins\\teldrive\\bin\\teldrive.new.exe"

@@ -692,7 +692,11 @@ pub fn on_deploy(id: u64, rq: &Rq) -> Value {
         "dl" => unpack(id, rq.state.clone()),
         "unzip" => {
             if let Some(u1) = rq.provided.get("u1") {
-                if u1.get("code").and_then(|v| v.as_i64()).is_some_and(|c| c != 0) {
+                if u1
+                    .get("code")
+                    .and_then(|v| v.as_i64())
+                    .is_some_and(|c| c != 0)
+                {
                     return fail(
                         id,
                         &format!("{} {}", t("deploy.step.unzip"), s(u1.get("stderr"))),
