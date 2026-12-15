@@ -1371,6 +1371,8 @@ mod tests {
         exe_exists: bool,
         /// 取校验文件（http.text）时是否失败
         sums_fail: bool,
+        /// 健康检查 `proc.run` 被调用了几次（版本探测也用 proc.run，要分开数）
+        health_calls: usize,
         copy_fails: Vec<String>,
         calls: Vec<String>,
         /// 每次 `proc.start` 的完整参数：用来断言 `keep_on_exit` 跟着「随软件启停」走。
@@ -1406,6 +1408,7 @@ mod tests {
                 kill_out: "KILLED".to_string(),
                 exe_exists: true,
                 sums_fail: false,
+                health_calls: 0,
                 copy_fails: vec![],
                 calls: vec![],
                 start_params: vec![],
@@ -1536,6 +1539,7 @@ mod tests {
                         }
                         json!({ "code": 0, "stdout": self.kill_out, "stderr": "" })
                     } else {
+                        self.health_calls += 1;
                         json!({
                             "code": if self.health_ok { 0 } else { 1 },
                             "stdout": if self.health_ok { "READY 200 ok" } else { "TIMEOUT" },
@@ -1675,10 +1679,7 @@ mod tests {
             !f.calls.iter().any(|c| c == "proc.start"),
             "no start before the hash matches"
         );
-        assert!(
-            !f.calls.iter().any(|c| c == "proc.run"),
-            "no health probe before the hash matches"
-        );
+        assert_eq!(f.health_calls, 0, "no health probe");
     }
 
     #[test]
