@@ -47,7 +47,7 @@
 
 - 新部署的 teldrive 默认版本升到 2.0.19（官方 release 附 `teldrive_checksums.txt`）。
 - `ci.yml` 在打包校验之后新增 `node scripts/check-deploy.mjs`：用 CI 刚编出来的 wasm 真跑一遍 WASI 端到端，并上传 `dist/teldrive-*.zip`。
-- 单元测试 45 条（版本解析、零落盘检查、按 pid 核验停服、pid 保留、自动检测与 24h 节流 / 1h 退避），`check-deploy.mjs` 55 条场景。
+- 单元测试 51 条（版本解析、零落盘检查、按 pid 核验停服、pid 保留、检查排序与 HTTP 状态、自动检测与 24h 节流 / 1h 退避），`check-deploy.mjs` 56 条场景（含「按 pid 停服 + 完整回滚」的 16 轮预算用例）。
 
 ## 0.4.2
 
