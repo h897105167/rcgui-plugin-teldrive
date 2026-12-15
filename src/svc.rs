@@ -33,34 +33,14 @@ fn ctx(kv: &Value) -> (Paths, u16) {
     (Paths::new(&root), port)
 }
 
-fn handle_of(kv: &Value) -> String {
+/// teldrive 进程在宿主进程表里的句柄。句柄随宿主重启就失效，只能用来「当场」停。
+pub(crate) fn handle_of(kv: &Value) -> String {
     s(kv_state(kv).get("proc").and_then(|p| p.get("handle")))
 }
 
 /// 便携数据库进程的句柄。用外部数据库时这里是空的。
 fn pg_handle_of(kv: &Value) -> String {
     s(kv_state(kv).get("pgproc").and_then(|p| p.get("handle")))
-}
-
-/// 收掉“已在跑的那一个”teldrive 进程，供改完配置后重启用。
-///
-/// 句柄还在就交给宿主停；句柄随宿主重启丢了，才按 kv 里的 pid 去核对着停
-/// （`kill_need` 会先确认那个 pid 确实是本插件的 exe）。两条路都不通时返回
-/// None，调用方据此提示用户手动处理。
-pub(crate) fn stop_need(kv: &Value, p: &Paths) -> Option<Value> {
-    let handle = handle_of(kv);
-    if !handle.is_empty() {
-        return Some(need_item(
-            "proc.stop",
-            "stopped",
-            json!({ "handle": handle }),
-        ));
-    }
-    let pid = pid_of(kv, "proc");
-    if pid > 0 {
-        return Some(kill_need("stopped", pid, &p.teldrive_exe(), &p.log_file));
-    }
-    None
 }
 
 /// `net.port_open` 的结果。没拿到就当端口没开。
@@ -90,6 +70,156 @@ fn pg_port_of(kv: &Value) -> u16 {
 
 fn uses_portable_db(kv: &Value) -> bool {
     s(kv_state(kv).get("mode")) == "portable"
+}
+
+/// `proc.stop` 是否真的停掉了那个进程。
+///
+/// 句柄是宿主进程表里的东西：RCGUI 一重启，旧的 handle 就查不到了，宿主这时
+/// 要么回 `{stopped:false}`，要么直接给 `_error`。两种都说明句柄已经没用，
+/// 调用方必须回退到按路径核验的兜底停服，否则「停止」永远停不掉。
+pub(crate) fn stopped_of(provided: &Value, key: &str) -> bool {
+    if got_err(provided, key).is_some() {
+        return false;
+    }
+    got(provided, key).get("stopped").and_then(|v| v.as_bool()) == Some(true)
+}
+
+/// 兜底停服脚本里「按 pid + 路径核验停 teldrive」的那一段。
+///
+/// 用 `@@..@@` 占位而不是 `format!`：脚本里全是 PowerShell 的 `{}` 与 `$`，
+/// 走 `format!` 就得把每个大括号都写成两个，改一行脚本要数一遍括号。
+/// 占位符只有本文件会填，且填的都是已经 `ps_quote` 过的路径与数字。
+/// 注释一律用英文：这段脚本会经宿主命令行传进 powershell.exe，少一层编码问题。
+const STOP_TD_SCRIPT: &str = r#"$td = @@TD@@
+$tpid = @@TPID@@
+$hit = @()
+# The pid was recorded by a previous RCGUI session and may have been reused,
+# so verify the image path before touching it.
+if ($tpid -gt 0) {
+  $one = Get-CimInstance Win32_Process -Filter "ProcessId=$tpid" -ErrorAction SilentlyContinue
+  if ($one -and ($one.ExecutablePath -ieq $td)) { $hit += [int]$one.ProcessId }
+}
+# Then sweep every process of that exact image. Only a bare command line or one
+# carrying config.yaml is the service itself; short probes such as
+# `teldrive.exe version` are left alone.
+Get-CimInstance Win32_Process -Filter "Name='teldrive.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+  if ($_.ExecutablePath -ieq $td) {
+    $c = $_.CommandLine
+    if (($c -eq $null) -or ($c -eq '') -or ($c -like '*config.yaml*')) {
+      if ($hit -notcontains [int]$_.ProcessId) { $hit += [int]$_.ProcessId }
+    }
+  }
+}
+foreach ($procId in $hit) { taskkill.exe /PID $procId /T /F | Out-Null }
+if ($hit.Count -gt 0) { 'TD=KILLED ' + ($hit -join ',') } else { 'TD=SKIP' }
+"#;
+
+/// 兜底停服脚本里「停便携 PostgreSQL」的那一段。
+///
+/// 先让 `pg_ctl` 走一次正常关闭（数据要落盘），再清掉剩下的 postmaster 与
+/// `--forkchild` 工作进程。两处都只认本插件 `pg\pgsql\bin\postgres.exe`，
+/// 系统里别的 PostgreSQL 一概不碰。
+const STOP_PG_SCRIPT: &str = r#"$pg = @@PG@@
+$data = @@DATA@@
+$ctl = @@CTL@@
+$gpid = @@GPID@@
+$hit = @()
+# Ask pg_ctl for a clean shutdown first so the data directory is flushed.
+if ((Test-Path -LiteralPath $ctl) -and (Test-Path -LiteralPath (Join-Path $data 'PG_VERSION'))) {
+  & $ctl -D $data stop -m fast -t 8 *> $null
+}
+if ($gpid -gt 0) {
+  $one = Get-CimInstance Win32_Process -Filter "ProcessId=$gpid" -ErrorAction SilentlyContinue
+  if ($one -and ($one.ExecutablePath -ieq $pg)) { $hit += [int]$one.ProcessId }
+}
+# Whatever survives (postmaster or --forkchild workers) is that same image only.
+Get-CimInstance Win32_Process -Filter "Name='postgres.exe'" -ErrorAction SilentlyContinue | ForEach-Object {
+  if ($_.ExecutablePath -ieq $pg) {
+    if ($hit -notcontains [int]$_.ProcessId) { $hit += [int]$_.ProcessId }
+  }
+}
+foreach ($procId in $hit) { taskkill.exe /PID $procId /T /F | Out-Null }
+if ($hit.Count -gt 0) { 'PG=KILLED ' + ($hit -join ',') } else { 'PG=SKIP' }
+"#;
+
+/// 「按本插件路径核验停服」的 PowerShell 脚本。
+///
+/// 句柄丢了之后唯一可靠的依据是映像路径，所以脚本里每个判断都落在
+/// `ExecutablePath -ieq <本插件那一个 exe>` 上：别的目录里的同名程序、别的
+/// 程序一概不碰。路径为空时（还没部署）调用方不会走到这里。
+///
+/// 顺序是 teldrive 先、便携库后：反过来的话 teldrive 会一边报连不上库一边退出。
+fn stop_all_script(kv: &Value, p: &Paths, stop_td: bool, stop_pg: bool) -> String {
+    let mut out = String::from("$ProgressPreference = 'SilentlyContinue'\n");
+    if stop_td {
+        let exe = crate::cfg::ps_quote(&p.teldrive_exe());
+        let pid = pid_of(kv, "proc").to_string();
+        let part = STOP_TD_SCRIPT.replace("@@TD@@", &exe).replace("@@TPID@@", &pid);
+        out.push_str(&part);
+    }
+    if stop_pg {
+        let exe = crate::cfg::ps_quote(&p.pg_exe());
+        let data = crate::cfg::ps_quote(&p.pgdata);
+        let ctl = crate::cfg::ps_quote(&format!("{}\\pg_ctl.exe", p.pg_bin()));
+        let pid = pid_of(kv, "pgproc").to_string();
+        let part = STOP_PG_SCRIPT
+            .replace("@@PG@@", &exe)
+            .replace("@@DATA@@", &data)
+            .replace("@@CTL@@", &ctl)
+            .replace("@@GPID@@", &pid);
+        out.push_str(&part);
+    }
+    out
+}
+
+/// 兜底停服：一条 PowerShell 里按路径核验停掉本插件的 teldrive（必要时连便携库）。
+fn stop_all_fallback_need(kv: &Value, p: &Paths, stop_td: bool, stop_pg: bool) -> Value {
+    need_item(
+        "proc.run",
+        "fallback",
+        json!({
+            "program": "powershell.exe",
+            "args": [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                stop_all_script(kv, p, stop_td, stop_pg)
+            ],
+            "timeout_ms": 20000,
+            "log": p.log_file,
+        }),
+    )
+}
+
+/// 只停 teldrive 的兜底停服，供改完配置后重启（`on_proxy_apply`）复用。
+///
+/// 根目录为空时返回 None：`ExecutablePath -ieq ''` 会匹配到一切，绝不能发出去。
+pub(crate) fn stop_teldrive_fallback_need(kv: &Value, p: &Paths) -> Option<Value> {
+    if p.root.is_empty() {
+        return None;
+    }
+    Some(stop_all_fallback_need(kv, p, true, false))
+}
+
+/// 端口复核：teldrive 的，以及便携库的（用外部库时不问）。结论在 `verify` 步。
+fn probe_need(id: u64, kv: &Value, port: u16, tries: u64) -> Value {
+    let mut list = vec![need_item(
+        "net.port_open",
+        "topen",
+        json!({ "port": port, "timeout_ms": 1200 }),
+    )];
+    if uses_portable_db(kv) {
+        list.push(need_item(
+            "net.port_open",
+            "pgopen",
+            json!({ "port": pg_port_of(kv), "timeout_ms": 800 }),
+        ));
+    }
+    need(
+        id,
+        json!({ "step": "verify", "kv": kv, "port": port, "tries": tries }),
+        list,
+    )
 }
 
 /// 一次 `action:"state"`（含 on_start 的静默探测）的完整面板。
@@ -503,8 +633,19 @@ mod tests {
         sums_status: u64,
         /// `fs.meta` 说 teldrive.exe 在不在
         exe_exists: bool,
+        /// `proc.stop` 是否真的停掉了那个进程。false = 句柄已经随 RCGUI 重启失效
+        /// （宿主回 `{stopped:false}`），或者干脆回 `_error`（`stop_errors`）。
+        stop_ok: bool,
+        /// `proc.stop` 是回 `{stopped:false}` 还是直接报错。两种都必须能回退。
+        stop_errors: bool,
+        /// 兜底脚本能不能命中本插件路径的进程。false = 端口被外部程序占着。
+        fallback_hits: bool,
+        /// 每次 `proc.run` 的脚本/参数，用来断言兜底真的发了、且只认本插件路径。
+        runs: Vec<String>,
         keep: Vec<bool>,
         calls: Vec<String>,
+        /// 走完一个动作一共用了几轮（宿主对面板动作的预算就是 16 轮）。
+        rounds: u64,
     }
 
     impl Fake {
@@ -524,9 +665,37 @@ mod tests {
                 sums: format!("{}  teldrive-9.9.9-windows-amd64.zip\n", "1".repeat(64)),
                 sums_status: 200,
                 exe_exists: true,
+                stop_ok: true,
+                stop_errors: false,
+                fallback_hits: true,
+                runs: Vec::new(),
                 keep: Vec::new(),
                 calls: Vec::new(),
+                rounds: 0,
             }
+        }
+
+        /// 收尾那一轮写的 `_state`（把 ops 应用一遍），用来断言句柄真的被清掉了。
+        fn kv_state_after(&self, out: &Value) -> Value {
+            let kv = json!({ "_state": self.kv.clone() });
+            let mut st = kv_state(&kv);
+            let ops = out
+                .get("ops")
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for op in ops {
+                let is_state = op.get("op").and_then(|v| v.as_str()) == Some("kv.set")
+                    && op.get("key").and_then(|v| v.as_str()) == Some("_state");
+                if is_state {
+                    st = op
+                        .get("value")
+                        .and_then(|v| v.as_object())
+                        .cloned()
+                        .unwrap_or_default();
+                }
+            }
+            Value::Object(st)
         }
 
         fn answer(&mut self, cap: &str, p: &Value) -> Value {
@@ -564,8 +733,37 @@ mod tests {
                     }
                 }
                 "proc.status" => json!({ "running": self.running, "pid": 12 }),
+                "proc.stop" => {
+                    if self.stop_errors {
+                        json!({ "_error": "找不到该进程的句柄" })
+                    } else if self.stop_ok {
+                        self.running = false;
+                        self.pg_running = false;
+                        json!({ "stopped": true })
+                    } else {
+                        // 句柄失效：进程还在跑，宿主已经管不到它了。
+                        json!({ "stopped": false })
+                    }
+                }
                 "env.info" => json!({ "arch": "x86_64", "data_dir": "C:\\data" }),
-                "proc.run" => json!({ "code": 0, "stdout": self.version_out, "stderr": "" }),
+                "proc.run" => {
+                    let text = format!("{p}");
+                    self.runs.push(text.clone());
+                    // 兜底脚本：命中就说明那些进程已经被 taskkill 掉，端口随之释放。
+                    if text.contains("ExecutablePath") && text.contains("taskkill") {
+                        if self.fallback_hits {
+                            self.running = false;
+                            self.pg_running = false;
+                            return json!({
+                                "code": 0,
+                                "stdout": "TD=KILLED 6260\nPG=KILLED 5764",
+                                "stderr": ""
+                            });
+                        }
+                        return json!({ "code": 0, "stdout": "TD=SKIP\nPG=SKIP", "stderr": "" });
+                    }
+                    json!({ "code": 0, "stdout": self.version_out, "stderr": "" })
+                }
                 "http.text" => {
                     let url = s(p.get("url"));
                     if url.ends_with(crate::update::SUMS_ASSET) {
@@ -604,7 +802,8 @@ mod tests {
     fn drive_at(f: &mut Fake, action: &str, form: Value, now: Value) -> Value {
         let mut provided = Map::new();
         let mut state = Value::Null;
-        for _ in 0..16 {
+        for round in 1..=16u64 {
+            f.rounds = round;
             let params = json!({
                 "action": action,
                 "form": form,
@@ -875,6 +1074,193 @@ mod tests {
         let out = drive(&mut f, "state", auto_form("true"));
         assert!(!f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
         assert!(out["ops"].as_array().map(|a| a.is_empty()).unwrap_or(false));
+    }
+
+    // ---------------- 0.4.3：「停止」必须真的停掉服务 ----------------
+
+    /// 一个「已经在跑」的实例：端口开着，kv 里记着句柄与 pid。
+    fn running_fake() -> Fake {
+        let mut f = Fake::new();
+        f.running = true;
+        f.pg_running = true;
+        f.kv["proc"] = json!({ "handle": "td#1", "pid": 6260 });
+        f.kv["pgproc"] = json!({ "handle": "pg#1", "pid": 5764 });
+        f
+    }
+
+    /// 兜底脚本必须只认本插件那两个 exe，绝不按名字或别的路径动手。
+    fn assert_script_locks_our_paths(f: &Fake) {
+        let script = f
+            .runs
+            .iter()
+            .find(|r| r.contains("taskkill"))
+            .expect("兜底脚本没有发出去");
+        // 路径在 JSON 里是转义过的（`\` 变 `\\`），所以这里只断言关键片段。
+        assert!(
+            script.contains("teldrive\\\\bin\\\\teldrive.exe"),
+            "脚本没锁定本插件的 teldrive.exe: {script}"
+        );
+        assert!(
+            script.contains("pgsql\\\\bin\\\\postgres.exe"),
+            "脚本没锁定本插件的 postgres.exe: {script}"
+        );
+        assert!(
+            script.contains("-ieq $td") && script.contains("-ieq $pg"),
+            "路径必须用 -ieq 精确比对: {script}"
+        );
+    }
+
+    #[test]
+    fn a_live_handle_stops_the_service_without_the_powershell_fallback() {
+        let mut f = running_fake();
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("ok"));
+        assert!(
+            f.runs.is_empty(),
+            "句柄有效时不该再跑兜底脚本: {:?}",
+            f.runs
+        );
+        // 端口确实关了才允许写「已停止」，并把两个句柄都清掉。
+        assert!(
+            f.calls.iter().any(|c| c == "net.port_open"),
+            "{:?}",
+            f.calls
+        );
+        assert_eq!(f.kv_state_after(&out)["proc"], Value::Null);
+        assert_eq!(f.kv_state_after(&out)["pgproc"], Value::Null);
+        assert_eq!(
+            body.get("enabled")
+                .and_then(|v| v.get("stop"))
+                .and_then(|v| v.as_bool()),
+            Some(false),
+            "停掉之后「停止」按钮该灰掉"
+        );
+    }
+
+    #[test]
+    fn a_stale_handle_falls_back_to_the_verified_path_stop() {
+        // RCGUI 重启后旧句柄查不到：宿主回 {stopped:false}，进程其实还在。
+        let mut f = running_fake();
+        f.stop_ok = false;
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        assert_script_locks_our_paths(&f);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("ok"));
+        assert_eq!(f.kv_state_after(&out)["proc"], Value::Null);
+        assert!(!f.running, "兜底脚本跑完端口该关了");
+    }
+
+    #[test]
+    fn a_handle_that_errors_falls_back_too() {
+        // 有的宿主在句柄失效时直接给 _error，而不是 {stopped:false}。
+        let mut f = running_fake();
+        f.stop_errors = true;
+        let out = drive(&mut f, "stop", json!({}));
+        assert_script_locks_our_paths(&f);
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok")
+        );
+    }
+
+    #[test]
+    fn a_null_proc_still_stops_our_own_instance() {
+        // 本机现场：kv 里 proc / pgproc 都是 null，进程却是本插件起的。
+        let mut f = Fake::new();
+        f.running = true;
+        f.pg_running = true;
+        f.kv["proc"] = Value::Null;
+        f.kv["pgproc"] = Value::Null;
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        assert_script_locks_our_paths(&f);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("ok"));
+        assert_eq!(
+            body.get("status").and_then(|v| v.as_str()),
+            Some(t("svc.stopped_toast").as_str())
+        );
+        assert!(
+            !f.calls.iter().any(|c| c == "proc.stop"),
+            "没有句柄就不该拿空句柄去问宿主: {:?}",
+            f.calls
+        );
+    }
+
+    #[test]
+    fn an_external_process_on_the_port_is_never_reported_as_stopped() {
+        // 端口被无关程序占着：兜底脚本 SKIP，复探之后端口仍通。
+        let mut f = running_fake();
+        f.stop_ok = false;
+        f.fallback_hits = false;
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("err"));
+        assert!(
+            !body["status"].as_str().unwrap_or("").is_empty(),
+            "必须给出原因"
+        );
+        assert!(
+            body.get("toast").is_some(),
+            "必须提示用户手动处理: {body}"
+        );
+        // 至少重试过一次端口，而且失败态下「停止」还能再点。
+        assert!(
+            f.calls.iter().filter(|c| *c == "net.port_open").count() >= 2,
+            "端口必须复核: {:?}",
+            f.calls
+        );
+        assert_eq!(
+            body.get("enabled")
+                .and_then(|v| v.get("stop"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn stopping_an_already_stopped_service_is_idempotent() {
+        // 端口本来就关着：不管有没有句柄，点「停止」都该安静收场。
+        let mut f = Fake::new();
+        f.kv["proc"] = json!({ "handle": "td#1", "pid": 6260 });
+        let out = drive(&mut f, "stop", json!({}));
+        let body = body_of(&out);
+        assert_eq!(body.get("lamp").and_then(|v| v.as_str()), Some("ok"));
+        assert_eq!(f.kv_state_after(&out)["proc"], Value::Null);
+
+        let mut g = Fake::new();
+        g.kv["proc"] = Value::Null;
+        let out = drive(&mut g, "stop", json!({}));
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok")
+        );
+    }
+
+    #[test]
+    fn stop_without_a_deployed_root_asks_for_a_path() {
+        let mut f = Fake::new();
+        f.kv = json!({ "root": "", "port": 8080 });
+        let out = drive(&mut f, "stop", json!({}));
+        assert_eq!(f.calls, vec!["kv.get_all"], "没路径就什么都不该动");
+        assert!(f.runs.is_empty());
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("err")
+        );
+    }
+
+    #[test]
+    fn the_stop_state_machine_stays_inside_six_rounds() {
+        // 最坏路径：旧句柄 + 回退 + 一次端口重试，总共 4 轮，远低于 16 轮预算。
+        let mut f = running_fake();
+        f.stop_ok = false;
+        let out = drive(&mut f, "stop", json!({}));
+        assert!(
+            out.get("state").is_none(),
+            "收尾那一轮不该再要能力: {out}"
+        );
+        assert!(f.rounds <= 6, "停止最多 6 轮，实际 {}", f.rounds);
     }
 }
 
@@ -1175,9 +1561,12 @@ fn start_impl(id: u64, rq: &Rq, auto: bool) -> Value {
 ///
 /// 升级流程（`update.rs`）复用同一条核验：端口有人监听、句柄却没有时，只信这个。
 pub(crate) fn kill_need(key: &str, pid: u64, exe: &str, log: &str) -> Value {
+    // 路径可能带空格、`$`、单引号（用户可以把数据目录放在任意位置），
+    // 直接塞进单引号字符串里会被 PowerShell 解释成别的东西，必须先转义。
+    let exe = crate::cfg::ps_quote(exe);
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; \
-         if ($p -and ($p.ExecutablePath -ieq '{exe}')) {{ \
+         if ($p -and ($p.ExecutablePath -ieq {exe})) {{ \
              taskkill.exe /PID {pid} /T /F | Out-Null; 'KILLED' \
          }} else {{ 'SKIP' }}"
     );
@@ -1245,50 +1634,133 @@ pub fn on_stop(id: u64, rq: &Rq) -> Value {
             vec![need_item("kv.get_all", "kv", json!({}))],
         ),
 
+        // 有句柄就先交给宿主停；没有句柄（RCGUI 重启过、或者上一版把 proc 清成了
+        // null）就只能按本插件路径核验着停，否则这里会直接报「找不到句柄」——
+        // 明明进程就是本插件自己起的。
         "go" => {
             let kv = got(&rq.provided, "kv");
             let (p, port) = ctx(&kv);
+            if p.root.is_empty() {
+                return fail(id, &t("deploy.need_path"));
+            }
             let h = handle_of(&kv);
             let pgh = pg_handle_of(&kv);
-            // 句柄会随宿主重启丢失，而进程因 keep_on_exit 还在跑，这时只剩 kv 里的
-            // pid 能把它们收掉；句柄和 pid 都没有才真的没得停。
-            let tpid = pid_of(&kv, "proc");
-            let gpid = pid_of(&kv, "pgproc");
-            if h.is_empty() && pgh.is_empty() && tpid == 0 && gpid == 0 {
-                return fail(id, &f(&t("svc.no_handle"), &[&port.to_string()]));
-            }
-            // 先停 teldrive，再停便携库 —— 反过来的话 teldrive 会一边报连接错误一边退。
             let mut list = Vec::new();
             if !h.is_empty() {
                 list.push(need_item("proc.stop", "stop", json!({ "handle": h })));
-            } else if tpid > 0 {
-                list.push(kill_need("stop", tpid, &p.teldrive_exe(), &p.log_file));
             }
             if !pgh.is_empty() {
                 list.push(need_item("proc.stop", "pgstop", json!({ "handle": pgh })));
-            } else if gpid > 0 {
-                list.push(kill_need("pgstop", gpid, &p.pg_exe(), &p.log_file));
             }
-            need(id, json!({ "step": "report", "kv": kv }), list)
+            if list.is_empty() {
+                // 一个句柄都没有：直接兜底停服，别再拿空句柄去问宿主。
+                return need(
+                    id,
+                    json!({ "step": "after_fallback", "kv": kv, "port": port, "tries": 0 }),
+                    vec![stop_all_fallback_need(&kv, &p, true, uses_portable_db(&kv))],
+                );
+            }
+            need(
+                id,
+                json!({ "step": "after_handle", "kv": kv, "port": port, "tries": 0 }),
+                list,
+            )
         }
 
-        "report" => {
+        // 句柄失效（RCGUI 重启后旧 handle 查不到）时自动回退到路径核验停服；
+        // 全部句柄都真的停掉了才跳过 PowerShell，直接去复核端口。
+        "after_handle" => {
             let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
-            // 进程已经不在时 proc.stop 也会报错，这种错没意义，照样清掉句柄。
+            let (p, port) = ctx(&kv);
+            let h = handle_of(&kv);
+            let pgh = pg_handle_of(&kv);
+            let td_ok = h.is_empty() || stopped_of(&rq.provided, "stop");
+            let pg_ok =
+                !uses_portable_db(&kv) || pgh.is_empty() || stopped_of(&rq.provided, "pgstop");
+            if td_ok && pg_ok {
+                return probe_need(id, &kv, port, 0);
+            }
+            need(
+                id,
+                json!({ "step": "after_fallback", "kv": kv, "port": port, "tries": 0 }),
+                vec![stop_all_fallback_need(&kv, &p, !td_ok, !pg_ok)],
+            )
+        }
+
+        "after_fallback" => {
+            let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
+            let (_, port) = ctx(&kv);
+            let tries = rq.state["tries"].as_u64().unwrap_or(0);
+            probe_need(id, &kv, port, tries)
+        }
+
+        // 只认端口：taskkill 的返回码和句柄的 stopped 都可能骗人（进程已经退了
+        // 也会报错），而端口开着就说明服务还活着，绝不能在这时报「已停止」。
+        "verify" => {
+            let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
+            let (_, port) = ctx(&kv);
+            let tries = rq.state["tries"].as_u64().unwrap_or(0);
+            let topen = open_of(&rq.provided, "topen");
+            // 便携库只有真的关了才清句柄：还开着就说明它没被我们停掉（可能是
+            // 外部实例），留着下次「停止」还能再试一次。
+            let pg_gone = !uses_portable_db(&kv) || !open_of(&rq.provided, "pgopen");
+            if !topen {
+                let ops = vec![state_op(&kv, |st| {
+                    st.insert("proc".into(), Value::Null);
+                    if pg_gone {
+                        st.insert("pgproc".into(), Value::Null);
+                    }
+                })];
+                return done_ops(
+                    id,
+                    ops,
+                    json!({
+                        "status": t("svc.stopped_toast"),
+                        "lamp": "ok",
+                        "enabled": { "start": true, "stop": false },
+                        "toast": { "level": "info", "message": t("svc.stopped_toast") },
+                    }),
+                );
+            }
+            // 刚 taskkill 完，Windows 释放监听端口有几十毫秒的滞后：只重试一次。
+            if tries == 0 {
+                let mut list = vec![
+                    need_item(
+                        "proc.run",
+                        "delay",
+                        json!({"program":"ping.exe","args":["-n","2","127.0.0.1"],"timeout_ms":3000}),
+                    ),
+                    need_item(
+                        "net.port_open",
+                        "topen",
+                        json!({ "port": port, "timeout_ms": 1200 }),
+                    ),
+                ];
+                if uses_portable_db(&kv) {
+                    list.push(need_item(
+                        "net.port_open",
+                        "pgopen",
+                        json!({ "port": pg_port_of(&kv), "timeout_ms": 800 }),
+                    ));
+                }
+                return need(
+                    id,
+                    json!({ "step": "verify", "kv": kv, "port": port, "tries": 1 }),
+                    list,
+                );
+            }
+            // 重试之后端口仍通：占着端口的是别的程序，不是我们起的那个。这时
+            // 只能如实说清楚，并清掉已经没用的旧句柄，让「停止」还能再点一次。
             let ops = vec![state_op(&kv, |st| {
                 st.insert("proc".into(), Value::Null);
-                st.insert("pgproc".into(), Value::Null);
+                if pg_gone {
+                    st.insert("pgproc".into(), Value::Null);
+                }
             })];
-            done_ops(
-                id,
-                ops,
-                json!({
-                    "status": t("svc.stopped_toast"),
-                    "lamp": "ok",
-                    "enabled": { "start": true, "stop": false },
-                    "toast": { "level": "info", "message": t("svc.stopped_toast") },
-                }),
-            )
+            let mut body = fail(id, &f(&t("svc.no_handle"), &[&port.to_string()]));
+            body["ops"] = json!(ops);
+            body["result"]["body"]["enabled"] = json!({ "start": false, "stop": true });
+            body
         }
 
         _ => fail(id, &t("action.unknown")),

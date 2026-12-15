@@ -22,6 +22,14 @@ RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldr
 - 升级与回滚重启后把新进程的 `pid` 一起写回 kv，下次重启 RCGUI 后「停止」还停得掉。
 - 新部署默认版本升到 `2.0.19`（官方 release 附 `teldrive_checksums.txt`）。
 
+**「停止」按钮真的停得掉了**
+
+- 旧逻辑把「有句柄」当成唯一出路：句柄随 RCGUI 重启失效后 `proc.stop` 停不掉，插件却照样清空 `proc`/`pgproc` 并报「已停止」，下次再点就只剩「找不到该进程的句柄」这一句。现在句柄失效会自动回退到按路径核验的兜底停服，`proc` 是 `null` 时也不再直接报错。
+- 兜底停服只认本插件自己的那两个映像路径（`<数据目录>\bin\teldrive.exe`、`<数据目录>\pg\pgsql\bin\postgres.exe`），先停 teldrive、再停便携 PostgreSQL（先 `pg_ctl stop -m fast`，剩下的 postmaster 与 `--forkchild` 工作进程再 `taskkill`）。别的目录、别的程序的同名进程一概不碰。
+- 结论只认端口：端口确实关了才写「已停止」并清句柄；端口被外部程序占着时如实报错、保留「停止」按钮，绝不谎报成功。
+- 「传输代理」保存后的重启走同一条路：旧句柄失效或没有句柄时也能停掉旧进程再按新配置重启，端口仍被占着就照实说新配置没生效。
+- 停止最多 4 轮，远低于宿主的 16 轮预算。
+
 ## 0.4.2
 
 已有用户升级前请先备份数据并完全退出 RCGUI，保留原插件目录和其中的 `config.yaml`、`kv.json`、`bin`、`pg`、`pgdata`。手动更新插件时只覆盖 `config.json`、`main.wasm` 和 `check.sha256`。RCGUI 0.3.7 的 ZIP 升级会整体替换插件目录，默认数据位于该目录时请勿卸载或整目录替换。
@@ -143,7 +151,7 @@ pwsh scripts/pack.ps1 -SkipBuild               # 只重新打包，不重新编�
 
 插件是 WASI 程序：宿主把请求 JSON 写进 stdin，插件把应答 JSON 写到 stdout。一次操作可以要求宿主先做若干件事（读 kv、下载、运行命令…），宿主把结果回填后再调一次，默认最多 16 轮（`update` 这类动作 32 轮）。协议细节见本体的 `docs/PLUGIN.md`。
 
-构建完成后，在仓库根目录用 Node.js 20 或更高版本运行 `node scripts/check-deploy.mjs`。脚本运行实际 WASM，模拟文件、网络、数据库和进程能力，检查部署动作、重复启动、健康检查、升级与回滚，以及 0.4.3 的版本探测、零落盘检查、按 pid 核验停服与自动检测节流。不会连接实际服务。
+构建完成后，在仓库根目录用 Node.js 20 或更高版本运行 `node scripts/check-deploy.mjs`。脚本运行实际 WASM，模拟文件、网络、数据库和进程能力，检查部署动作、重复启动、健康检查、升级与回滚，以及 0.4.3 的版本探测、零落盘检查、按 pid 核验停服、自动检测节流，和「停止」的有效句柄 / 失效句柄回退 / `proc: null` 兜底 / 外部占用端口拒绝谎报、代理改完后的重启。不会连接实际服务。
 
 ```
 src/main.rs    WASI 入口、manifest、按 action 分发

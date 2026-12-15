@@ -182,8 +182,16 @@ function run(action, opt = {}) {
           return { code: 0, stdout: opt.version ?? 'teldrive 2.0.14\n- commit: 1a2b3c4\n', stderr: '' };
         }
         const script = JSON.stringify(p.args || []);
+        if (script.includes('TD=') || script.includes('PG=')) {
+          // 兜底停服脚本：路径核验命中才真的杀掉，SKIP 表示端口被外部程序占着。
+          if (opt.killSkip) return { code: 0, stdout: 'TD=SKIP\nPG=SKIP', stderr: '' };
+          server = false;
+          pg = false;
+          return { code: 0, stdout: 'TD=KILLED 6260\nPG=KILLED 5764', stderr: '' };
+        }
         if (script.includes('taskkill')) {
-          // 真实脚本只在那个 pid 的映像路径确实是本插件的 exe 时才回 KILLED。
+          // 单 pid 核验停服（升级流程）：只在那个 pid 的映像路径确实是本插件的
+          // exe 时才回 KILLED。
           if (opt.killSkip) return { code: 0, stdout: 'SKIP', stderr: '' };
           server = false;
           return { code: 0, stdout: 'KILLED', stderr: '' };
@@ -208,6 +216,9 @@ function run(action, opt = {}) {
         return { pid: 9000 + starts.length, handle };
       }
       case 'proc.stop': {
+        // 句柄随 RCGUI 重启失效时宿主给 {stopped:false}（或直接报错），进程还在跑。
+        if (opt.stopError) return { _error: 'no such handle' };
+        if (opt.staleHandle) return { stopped: false };
         const stopped = live.delete(p.handle);
         if (stopped) server = false;
         return { stopped };
@@ -685,6 +696,134 @@ test(
     assert.equal(r.body.lamp, 'err');
     assert(r.kv._state.proc.handle, 'rolled-back handle kept');
     assert(r.kv._state.proc.pid > 0, 'rolled-back pid kept');
+  },
+);
+// ---------------- 0.4.3：「停止」必须真的停掉服务，停不掉就如实说 ----------------
+// 现场：kv 里 proc/pgproc 是 null，端口 8080 却被本插件自己起的 teldrive 占着。
+// 旧逻辑在这里直接报「找不到该进程的句柄」，进程纹丝不动。
+test(
+  'stop with a null handle falls back to the verified path stop',
+  'stop',
+  { open: true, saved: { proc: null, pgproc: null } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok');
+    assert.equal(r.body.enabled.stop, false);
+    assert.equal(r.kv._state.proc, null, 'the dead handle must be cleared');
+    assert.equal(r.kv._state.pgproc, null);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the fallback must verify the exe path before killing',
+    );
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.stop'),
+      'no empty handle may be handed to the host',
+    );
+    assert(r.round <= 6, 'stop must stay inside 6 rounds, took ' + r.round);
+  },
+);
+test(
+  'stop with a live handle never runs the fallback',
+  'stop',
+  { open: true, owned: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok');
+    assert.equal(r.body.enabled.stop, false);
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'a working handle must not spawn PowerShell',
+    );
+    assert.equal(r.kv._state.proc, null);
+  },
+);
+test(
+  'stop falls back when the handle is stale after a host restart',
+  'stop',
+  { open: true, staleHandle: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'a stale handle must fall back to the path check',
+    );
+    assert.equal(r.kv._state.proc, null);
+  },
+);
+test(
+  'stop falls back when the handle lookup errors',
+  'stop',
+  { open: true, stopError: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'an erroring handle must fall back too',
+    );
+  },
+);
+test(
+  'stop never claims success while an external process holds the port',
+  'stop',
+  { open: true, killSkip: true, saved: { proc: null, pgproc: null } },
+  (r) => {
+    assert.equal(r.body.lamp, 'err', 'must not pretend the service stopped');
+    assert.equal(r.body.toast.level, 'err');
+    assert.equal(r.body.enabled.stop, true, 'the button must stay usable');
+    assert(
+      r.calls.filter((c) => c.cap === 'net.port_open' && c.params.port === 8080).length >= 2,
+      'the port must be re-probed once before giving up',
+    );
+  },
+);
+test('stop on an already stopped service is idempotent', 'stop', { saved: { proc: null } }, (r) => {
+  assert.equal(r.body.lamp, 'ok');
+  assert.equal(r.body.enabled.stop, false);
+  assert.equal(r.kv._state.proc, null);
+});
+test('stop without a deployment root asks for a path', 'stop', { empty: true, fresh: true }, (r) => {
+  assert.equal(r.body.lamp, 'err');
+  assert(
+    !r.calls.some((c) => c.cap === 'proc.run' || c.cap === 'proc.stop'),
+    'nothing may be touched without a root',
+  );
+});
+test(
+  'proxy change restarts through the verified path stop when the handle is gone',
+  'proxy_apply',
+  { follow: 'true', open: true, saved: { proc: null }, form: { proxy: 'socks5://127.0.0.1:1080' } },
+  (r) => {
+    started(r, false);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the fallback must stop the old instance before restarting',
+    );
+  },
+);
+test(
+  'proxy change restarts after a stale handle',
+  'proxy_apply',
+  {
+    follow: 'true',
+    open: true,
+    owned: true,
+    staleHandle: true,
+    form: { proxy: 'socks5://127.0.0.1:1080' },
+  },
+  (r) => {
+    started(r, false);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'a stale handle must fall back to the path check',
+    );
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+  },
+);
+test(
+  'proxy change refuses to restart while an external process holds the port',
+  'proxy_apply',
+  { follow: 'true', open: true, killSkip: true, saved: { proc: null }, form: { proxy: 'socks5://127.0.0.1:1080' } },
+  (r) => {
+    assert.equal(r.body.lamp, 'err', 'must not pretend the new proxy took effect');
+    assert.equal(r.starts.length, 0);
   },
 );
 console.log({ passed, failures });

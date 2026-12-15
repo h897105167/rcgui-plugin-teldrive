@@ -1700,8 +1700,50 @@ pub fn on_proxy_apply(id: u64, rq: &Rq) -> Value {
                 );
             }
             let p = Paths::new(&s(kv_state(&kv).get("root")));
-            let Some(kill) = crate::svc::stop_need(&kv, &p) else {
-                // pid 与句柄都没有，谁都停不掉，只能让用户手点「停止」再「启动」。
+            // 有句柄就先交给宿主停；句柄随 RCGUI 重启失效、或者上一版把 proc 清成
+            // 了 null，就按本插件路径核验着停。两条都拿不到才让用户手动处理。
+            let handle = crate::svc::handle_of(&kv);
+            if !handle.is_empty() {
+                return need(
+                    id,
+                    keep(rq.state.clone(), "step", json!("after_stop")),
+                    vec![need_item(
+                        "proc.stop",
+                        "stopped",
+                        json!({ "handle": handle }),
+                    )],
+                );
+            }
+            let Some(kill) = crate::svc::stop_teldrive_fallback_need(&kv, &p) else {
+                // 连部署目录都还没记下来，谁都停不掉，只能让用户手点「停止」再「启动」。
+                let msg = t("proxy.no_handle");
+                return done(
+                    id,
+                    json!({
+                        "status": msg,
+                        "lamp": "warn",
+                        "toast": { "level": "warn", "message": msg },
+                    }),
+                );
+            };
+            need(
+                id,
+                keep(rq.state.clone(), "step", json!("start")),
+                vec![kill],
+            )
+        }
+
+        // `proc.stop` 的返回值不能当唯一依据，但也不能不看：句柄失效时宿主回
+        // `{stopped:false}`（或直接报错），这时进程还在，必须回退到路径核验停服，
+        // 否则下面的端口复核会一直通着，报「新配置没生效」。
+        "after_stop" => {
+            let kv = kv_of(rq);
+            let p = Paths::new(&s(kv_state(&kv).get("root")));
+            if crate::svc::stopped_of(&rq.provided, "stopped") {
+                // 句柄停成功了：跳过兜底脚本，直接复核端口。
+                return proxy_probe(id, rq);
+            }
+            let Some(kill) = crate::svc::stop_teldrive_fallback_need(&kv, &p) else {
                 let msg = t("proxy.no_handle");
                 return done(
                     id,
@@ -1721,21 +1763,7 @@ pub fn on_proxy_apply(id: u64, rq: &Rq) -> Value {
 
         // 停旧进程那一步的结果不能当判断依据：pid 早就退掉时 taskkill 也返回非 0，
         // 句柄失效同样是报错，而这两种情况下服务其实已经停了。真实状态只看端口。
-        "start" => {
-            let kv = kv_of(rq);
-            need(
-                id,
-                keep(rq.state.clone(), "step", json!("verify")),
-                vec![need_item(
-                    "net.port_open",
-                    "topen",
-                    json!({
-                        "port": port_of(&kv),
-                        "timeout_ms": 1500
-                    }),
-                )],
-            )
-        }
+        "start" => proxy_probe(id, rq),
 
         "verify" => {
             let kv = kv_of(rq);
@@ -1758,6 +1786,26 @@ pub fn on_proxy_apply(id: u64, rq: &Rq) -> Value {
 
         _ => fail(id, &t("action.unknown")),
     }
+}
+
+/// 停完旧进程后复核端口：开着说明旧配置的进程还在，关着才允许重启。
+///
+/// 句柄停成功和兜底脚本跑完都走这里 —— 两条路的返回码都不能直接当结论，
+/// 只有端口说实话（`taskkill` 对已经退掉的 pid 也返回非 0）。
+fn proxy_probe(id: u64, rq: &Rq) -> Value {
+    let kv = kv_of(rq);
+    need(
+        id,
+        keep(rq.state.clone(), "step", json!("verify")),
+        vec![need_item(
+            "net.port_open",
+            "topen",
+            json!({
+                "port": port_of(&kv),
+                "timeout_ms": 1500
+            }),
+        )],
+    )
 }
 
 /// 把一轮交回启动流程（`svc::on_start`），并把返回的 step 前缀成 `svc:`。
