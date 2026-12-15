@@ -1774,6 +1774,7 @@ fn svc_step(id: u64, rq: &Rq, step: &str) -> Value {
         form: rq.form.clone(),
         provided: rq.provided.clone(),
         state: keep(rq.state.clone(), "step", json!(step)),
+        now: rq.now.clone(),
     };
     let mut v = crate::svc::on_start(id, &sub);
     if let Some(o) = v.get_mut("state").and_then(|s| s.as_object_mut()) {

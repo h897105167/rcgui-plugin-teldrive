@@ -9,6 +9,17 @@ RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldr
 - 一个 Telegram 账号，能收到验证码。
 - 挂载那一步要求 RCGUI 当前连接的 rclone 带 `teldrive` 后端 —— 原版 rclone 没有，得用 tgdrive 的 fork。插件在创建远程前会先向 rclone 要一次后端列表，缺后端时不会硬建，而是把三条可选做法写在面板上。
 
+## 0.4.3
+
+**检测与更新 teldrive 版本**：维护页的「检查新版本」现在按**本机 exe 自己报的版本**判断，不再只信 kv 里记的号。
+
+- 打开面板时（开关 `auto_check_update`，默认开）自动查一次上游：距上次检查满 24 小时才查，网络失败静默退避 1 小时，不弹错误、不把面板染红、也不写假的版本号。
+- 「检查新版本」只读：release 接口、版本探测、官方 `teldrive_checksums.txt` 全在内存里比对，一个字节都不落盘。0.4.2 里那个把校验文件写进 RCGUI 工作目录的相对路径 `tmp` 缺陷已经修掉。
+- 顶部公共检查区（每一页都看得到）新增「teldrive 版本」：有可信新版时黄灯显示 `2.0.14 → 有新版 2.0.19（前往「维护」页升级）`，已是最新时显示版本号。
+- 重启 RCGUI 后句柄丢了也能升级：只要 kv 里还记着 pid，先用 `Get-CimInstance` 核对映像路径确实是本插件的 `teldrive.exe` 才结束它，再复探端口确认关闭；核对不上就拒绝，绝不按 pid 猜着杀。
+- 升级与回滚重启后把新进程的 `pid` 一起写回 kv，下次重启 RCGUI 后「停止」还停得掉。
+- 新部署默认版本升到 `2.0.19`（官方 release 附 `teldrive_checksums.txt`）。
+
 ## 0.4.2
 
 已有用户升级前请先备份数据并完全退出 RCGUI，保留原插件目录和其中的 `config.yaml`、`kv.json`、`bin`、`pg`、`pgdata`。手动更新插件时只覆盖 `config.json`、`main.wasm` 和 `check.sha256`。RCGUI 0.3.7 的 ZIP 升级会整体替换插件目录，默认数据位于该目录时请勿卸载或整目录替换。
@@ -31,7 +42,7 @@ RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldr
 | Telegram 登录 / Telegram sign-in | 扫码登录、验证码登录、两步验证密码、退出登录 |
 | 频道与机器人 / Channel and bots | 建频道、选频道、加机器人 token、选/删机器人 |
 | 远程挂载 / Remote and mount | 远程名、盘符、创建远程、挂载、卸载、传输代理 |
-| 维护 / Maintenance | 当前版本、最新版本、检查新版本、升级 teldrive |
+| 维护 / Maintenance | 当前版本、最新版本、打开时自动检测新版本、检查新版本、升级 teldrive |
 
 顶部那行状态、进度条、校验表是公共控件，故意不挂 page，所以在任何页都看得到。同一行的按钮始终在同一页（`line` 不跨页），否则宿主会把一行拆成两行。
 
@@ -41,7 +52,7 @@ RCGUI 插件：在本机一键部署 [teldrive](https://github.com/tgdrive/teldr
 
 ```powershell
 cd scripts
-pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.2.zip，并打印 zip 的 sha256
+pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.3.zip，并打印 zip 的 sha256
 ```
 
 把打印出来的 id / 版本 / sha256 抄进本体仓库的 `plugins/manifest.json`。`sha256` 必须用 Release 正文里那一串：宿主校验的是整包，而本地打的 zip 与 CI 打的 zip 压缩时间戳不同，`main.wasm` 也不保证逐字节一致（构建环境不同），整包哈希必然对不上——以 Release 里那个为准。
@@ -51,8 +62,8 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.2.zip，并打印 zip �
   "id": "teldrive",
   "name": "teldrive",
   "repo": "https://github.com/h897105167/rcgui-plugin-teldrive",
-  "tag": "v0.4.2",
-  "asset": "teldrive-0.4.2.zip",
+  "tag": "v0.4.3",
+  "asset": "teldrive-0.4.3.zip",
   "sha256": "打包脚本打印的那串",
   "dir": "teldrive"
 }
@@ -71,19 +82,19 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.2.zip，并打印 zip �
 
 ## 升级 teldrive
 
-维护页的「检查新版本」只读，不碰任何文件：它去 `api.github.com/repos/tgdrive/teldrive/releases/latest` 取最新 tag，按本机架构挑 `teldrive-<版本>-windows-amd64.zip` 或 `-arm64.zip`，再下载同一次 release 里的 `teldrive_checksums.txt`，比对里面的 sha256。「升级 teldrive」才会真的动手，顺序是：
+维护页的「检查新版本」只读，不碰任何文件：它去 `api.github.com/repos/tgdrive/teldrive/releases/latest` 取最新 tag，按本机架构挑 `teldrive-<版本>-windows-amd64.zip` 或 `-arm64.zip`，再把同一次 release 里的 `teldrive_checksums.txt` 取到内存里比对 sha256；同时跑一次 `teldrive.exe version`，用盘上真实的版本判断「有没有新版」。整个过程零写盘。「升级 teldrive」才会真的动手，顺序是：
 
-1. 再查一次 release，比版本；不比当前新就什么都不做。
+1. 再查一次 release，并探测本机 `bin\teldrive.exe version`（8 秒超时）：真实版本不比上游新就什么都不做。探测失败才回退 kv 里记的版本 → 内置默认版本。
 2. 下载 zip 到 `<数据目录>\tmp\`，用宿主下载时算出的 sha256 跟校验文件里那一行比对，不一致就删掉下载物并停下。这一步不会停服务，也不会碰 exe。
 3. 解压到 `<数据目录>\tmp\unpack\`，找出 `teldrive.exe`，记下它的 sha256，检查 PE 头与架构（读不出架构就中止，不猜）。
 4. 复制成 `bin\teldrive.new.exe`，再算一次它的 sha256，必须与第 3 步那个相同。这里比的是「解包出来的」和「复制到位的」两个 exe；安装包的 sha256 只在第 2 步跟校验文件比。
 5. 把当前的 `bin\teldrive.exe` 备份成 `bin\teldrive.exe.bak`。
-6. 停掉**本插件这一次启动的** teldrive：宿主 `proc.status` 认得句柄并且还在跑才算自己的。句柄拿不到就直接拒绝，见下面第二条硬规矩。
+6. 停掉**本插件这一次启动的** teldrive：句柄还在就交给宿主停；句柄随 RCGUI 重启丢了（kv 里还留着上次记下的 pid）则先用 `Get-CimInstance` 核对映像路径，只结束确实是本插件 `teldrive.exe` 的那个 pid，再复探端口确认已经关掉。两样都没有才拒绝，见下面第二条硬规矩。
 7. 把 `teldrive.new.exe` 覆盖到 `bin\teldrive.exe`，用原来的参数（`run --config <数据目录>\config.yaml`）重新启动。启动后先问一次 `proc.status`，确认这个句柄对应的进程还活着；宿主没给句柄就直接报错说明现状，且不回滚 —— 那时 exe 已是新版，回滚会再起一份旧进程抢同一个端口。
 8. 在一次调用里轮询 `http://127.0.0.1:<端口>/health/ready`：最多 20 次、每次间隔 1.5 秒、单次请求 4 秒超时。200 才算成功，然后清掉 zip 与解压目录。
 9. 升级前是停着的，健康检查通过后再停回去，并告诉你"已升级、服务仍按原来的停止状态"。
 
-任何一步失败都会拆开做回滚：先停掉这次启动的进程，再把 `.bak` 复制回 `bin\teldrive.exe`，最后按升级前的状态决定要不要用原参数重启。回滚的每一步都看结果：`proc.stop` 回 `stopped:false` 也算没停成功，那就不会去覆盖一个还在运行的 exe；复制回去之后要重算 sha256，跟备份对不上就报「备份是 A、恢复后是 B」。哪一步没成功就照实说"没恢复成功、需要手动处理"，不会只写一句"已回滚"。真的重启成功了，新进程的句柄会写回 kv —— 否则用户下次点停止，插件认不出这个进程。`pgdata\`、`config.yaml`、session、机器人 token 全程不碰。
+任何一步失败都会拆开做回滚：先停掉这次启动的进程，再把 `.bak` 复制回 `bin\teldrive.exe`，最后按升级前的状态决定要不要用原参数重启。回滚的每一步都看结果：`proc.stop` 回 `stopped:false` 也算没停成功，那就不会去覆盖一个还在运行的 exe；复制回去之后要重算 sha256，跟备份对不上就报「备份是 A、恢复后是 B」。哪一步没成功就照实说"没恢复成功、需要手动处理"，不会只写一句"已回滚"。真的重启成功了，新进程的句柄和 `pid` 都会写回 kv —— 否则用户下次点停止，插件认不出这个进程。`pgdata\`、`config.yaml`、session、机器人 token 全程不碰。
 
 三条硬规矩：
 
@@ -91,7 +102,7 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.2.zip，并打印 zip �
 - 端口通着但宿主不认识本插件的进程句柄：说明这个 teldrive 是别人（或你手动）起的，插件拒绝替换，请你自己先停。插件不会按历史 pid 去杀进程（pid 会被系统复用，杀错就是别人的进程）；确实要用 pid 时，先用 `Get-CimInstance` 核对那个 pid 的映像路径就是本插件的 `teldrive.exe` 才动手。
 - 升级操作只替换 `bin\teldrive.exe`。已有可用程序时，「一键部署」会保留本地版本。
 
-`fs.rename` 在宿主里不存在，所以替换实际是「复制覆盖 + 复核 sha256」，不是原子 rename。覆盖前已经停服并做了备份，最坏情况是被占用失败，那时插件会回滚并说明。整条升级链 13 轮宿主调用，连回滚分支也在轮数上限内（默认 16 轮，`update` 这类动作 32 轮）。
+`fs.rename` 在宿主里不存在，所以替换实际是「复制覆盖 + 复核 sha256」，不是原子 rename。覆盖前已经停服并做了备份，最坏情况是被占用失败，那时插件会回滚并说明。整条升级链 15 轮宿主调用以内（含按 pid 核验停服那一轮），回滚分支也在轮数上限内（默认 16 轮，`update` 这类动作 32 轮）。
 
 ## 权限
 
@@ -102,7 +113,7 @@ pwsh ./pack.ps1          # 构建 → dist/teldrive-0.4.2.zip，并打印 zip �
 | `kv` | 记住部署位置、端口、数据库方式、登录态、频道/机器人选择、挂载点、升级检查结果 |
 | `fs` | 建目录、解压、复制（部署与升级的备份/替换）、读校验文件、删临时文件、打开数据目录 |
 | `http` | 官方 release API、校验文件与 zip 下载、本机 `127.0.0.1` 的 teldrive API 与健康检查 |
-| `proc` | 起/停 teldrive 与便携 PostgreSQL、`tar.exe` 解压、`taskkill` 收尾、`ping` 当 sleep |
+| `proc` | 起/停 teldrive 与便携 PostgreSQL、`teldrive.exe version` 探真实版本、`tar.exe` 解压、核对 pid 后 `taskkill` 收尾、`ping` 当 sleep |
 | `net` | 探测端口是否已被占用（判断服务是否在跑、判断是不是别人起的） |
 | `rclone` | 建远程、挂载、卸载，以及创建前查询后端列表 |
 | `env` | 取数据目录、架构、是否提权 |
@@ -130,7 +141,7 @@ pwsh scripts/pack.ps1 -SkipBuild               # 只重新打包，不重新编�
 
 插件是 WASI 程序：宿主把请求 JSON 写进 stdin，插件把应答 JSON 写到 stdout。一次操作可以要求宿主先做若干件事（读 kv、下载、运行命令…），宿主把结果回填后再调一次，默认最多 16 轮（`update` 这类动作 32 轮）。协议细节见本体的 `docs/PLUGIN.md`。
 
-构建完成后，在仓库根目录用 Node.js 20 或更高版本运行 `node scripts/check-deploy.mjs`。脚本运行实际 WASM，模拟文件、网络、数据库和进程能力，检查部署动作、重复启动、健康检查、升级与回滚。不会连接实际服务。
+构建完成后，在仓库根目录用 Node.js 20 或更高版本运行 `node scripts/check-deploy.mjs`。脚本运行实际 WASM，模拟文件、网络、数据库和进程能力，检查部署动作、重复启动、健康检查、升级与回滚，以及 0.4.3 的版本探测、零落盘检查、按 pid 核验停服与自动检测节流。不会连接实际服务。
 
 ```
 src/main.rs    WASI 入口、manifest、按 action 分发

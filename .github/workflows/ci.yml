@@ -166,3 +166,16 @@ jobs:
               print("error: " + e, file=sys.stderr)
           sys.exit(1 if errors else 0)
           PY
+
+      # 用刚编出来的 wasm 冒充宿主跑一遍端到端：部署、启停、升级与自动检测都在这里
+      # 真跑状态机。只编过 wasm 不代表状态机能走完，这一步比单元测试更接近实机。
+      - name: WASI 端到端（真实 wasm）
+        run: node scripts/check-deploy.mjs
+
+      # 把打好的包传上来：验收 PR 时直接下载安装，不用本地再编一次。
+      - name: 上传插件包
+        uses: actions/upload-artifact@v4
+        with:
+          name: teldrive-package
+          path: dist/teldrive-*.zip
+          if-no-files-found: error

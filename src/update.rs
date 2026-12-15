@@ -27,13 +27,20 @@ pub(crate) const MAX_ZIP: u64 = 100 * 1024 * 1024;
 pub(crate) const MAX_TEXT: u64 = 256 * 1024;
 /// 健康检查整段预算：进程刚起来要几十秒才监听端口，这里一次给足。
 pub(crate) const HEALTH_TIMEOUT_MS: u64 = 120_000;
+/// 自动检测的间隔：打开面板时，距离上次检查超过一天才再问一次上游。
+pub(crate) const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// 自动检测失败后的退避：断网时不该每开一次面板就陪它超时两秒。
+pub(crate) const AUTO_CHECK_BACKOFF_SECS: u64 = 60 * 60;
+/// 探测本机 `teldrive.exe version` 的超时。实测输出稳定在 50ms 内，8 秒是余量。
+pub(crate) const VERSION_TIMEOUT_MS: u64 = 8000;
 
-struct Rel {
-    tag: String,
-    ver: String,
-    zip: String,
-    zip_url: String,
-    sums_url: String,
+pub(crate) struct Rel {
+    pub ver: String,
+    pub zip: String,
+    pub zip_url: String,
+    pub sums_url: String,
+    /// release 页面地址：面板上「发现新版」时告诉用户发布说明在哪。
+    pub html: String,
 }
 
 /// 升级过程中所有需要跨轮保存的东西。不可变：每轮从 state 读出来、原样写回去。
@@ -62,6 +69,8 @@ pub(crate) struct Plan {
     pub owned: bool,
     pub handle: String,
     pub new_handle: String,
+    /// 升级后新进程的 pid。宿主重启后句柄全失效，只有它能停掉这个进程。
+    pub new_pid: u64,
 }
 
 impl Plan {
@@ -86,6 +95,7 @@ impl Plan {
             "owned": self.owned,
             "handle": self.handle,
             "new_handle": self.new_handle,
+            "new_pid": self.new_pid,
         })
     }
 
@@ -113,6 +123,7 @@ impl Plan {
             owned: v.get("owned").and_then(|x| x.as_bool()).unwrap_or(false),
             handle: s(v.get("handle")),
             new_handle: s(v.get("new_handle")),
+            new_pid: v.get("new_pid").and_then(|x| x.as_u64()).unwrap_or(0),
         }
     }
 }
@@ -123,7 +134,7 @@ fn state_at(step: &str, kv: &Value, plan: &Plan) -> Value {
 
 // ---------------- release 解析 ----------------
 
-fn arch_of(env: &Value) -> String {
+pub(crate) fn arch_of(env: &Value) -> String {
     match s(env.get("arch")).to_ascii_lowercase().as_str() {
         "x86_64" | "amd64" => "amd64",
         "aarch64" | "arm64" => "arm64",
@@ -139,7 +150,7 @@ fn release_url(tag: &str, asset: &str) -> String {
 }
 
 /// `None` = 这个 release 没有适合当前架构的 Windows 包。
-fn parse_release(body: &Value, arch: &str) -> Result<Option<Rel>, String> {
+pub(crate) fn parse_release(body: &Value, arch: &str) -> Result<Option<Rel>, String> {
     if body.get("tag_name").is_none() {
         return Err(t("upd.not_release"));
     }
@@ -165,17 +176,26 @@ fn parse_release(body: &Value, arch: &str) -> Result<Option<Rel>, String> {
     let Some(zip) = zip else {
         return Ok(None);
     };
+    // release 页面：GitHub 给了 html_url 就用它，没给就按 tag 拼一个。
+    let html = {
+        let given = s(body.get("html_url"));
+        if given.is_empty() {
+            format!("https://github.com/tgdrive/teldrive/releases/tag/{tag}")
+        } else {
+            given
+        }
+    };
     Ok(Some(Rel {
         zip_url: release_url(&tag, &zip),
         sums_url: release_url(&tag, SUMS_ASSET),
-        tag,
         ver,
         zip,
+        html,
     }))
 }
 
 /// 校验文件是 `sha256sum` 的格式：`<64 位十六进制>  <文件名>`，文件名前可能多一个 `*`。
-fn checksum_of(text: &str, name: &str) -> Option<String> {
+pub(crate) fn checksum_of(text: &str, name: &str) -> Option<String> {
     let want = name.trim().to_ascii_lowercase();
     for line in text.lines() {
         let line = line.trim();
@@ -219,13 +239,147 @@ pub(crate) fn ver_gt(a: &str, b: &str) -> bool {
     false
 }
 
-fn cur_version(kv: &Value) -> String {
+pub(crate) fn cur_version(kv: &Value) -> String {
     let v = s(kv_state(kv).get("version"));
     if v.is_empty() {
         TELDRIVE_VER.to_string()
     } else {
         v
     }
+}
+
+// ---------------- 本机真实版本 ----------------
+
+/// 从 `teldrive.exe version` 的输出里认出安装版本。
+///
+/// 上游的格式是两行（`teldrive 2.0.14` 加一行 commit），但 help 或包装脚本可能写成
+/// `teldrive v2.0.19`、`Version: 2.0.19`。只认「至少两段纯数字」，所以 `dev`、
+/// `unknown`、commit 哈希都不会被当成版本。
+pub(crate) fn parse_teldrive_version(stdout: &str) -> Option<String> {
+    fn version_in(line: &str) -> Option<String> {
+        for raw in line.split(|c: char| {
+            c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')' | '[' | ']' | '/')
+        }) {
+            let token = raw.trim().trim_start_matches(['v', 'V', '=']);
+            if is_version(&token) {
+                return Some(token.to_string());
+            }
+        }
+        None
+    }
+    let mut fallback = None;
+    for line in stdout.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some(ver) = version_in(line) else {
+            continue;
+        };
+        let low = line.to_ascii_lowercase();
+        // 优先认明确写了程序名或 version 的那一行，免得把日志里的别的版本号捡回来。
+        if low.contains("teldrive") || low.starts_with("version") {
+            return Some(ver);
+        }
+        if fallback.is_none() {
+            fallback = Some(ver);
+        }
+    }
+    fallback
+}
+
+/// 形如 `2.0.19`、`2.1`：至少两段、每段都是数字。`2`、`dev`、`abc1234` 都不算。
+fn is_version(v: &str) -> bool {
+    let parts: Vec<&str> = v.split('.').collect();
+    parts.len() >= 2
+        && parts
+            .iter()
+            .all(|p| !p.is_empty() && p.len() <= 6 && p.chars().all(|c| c.is_ascii_digit()))
+}
+
+/// 问一次本机 exe 自己的版本。
+///
+/// 只看 `kv._state.version` 是不够的：用户可能换了 exe、复用了别的部署，或者上次
+/// 升级中断，kv 里的号就会和盘上的 real thing 对不上。
+pub(crate) fn probe_version_need(p: &Paths) -> Value {
+    need_item(
+        "proc.run",
+        "ver",
+        json!({
+            "program": p.teldrive_exe(),
+            "args": ["version"],
+            "timeout_ms": VERSION_TIMEOUT_MS,
+        }),
+    )
+}
+
+/// 真实版本优先，探测不到才回退 kv 里记的，再不行用内置的默认版本。
+pub(crate) fn detected_version(provided: &Value, key: &str, kv: &Value) -> String {
+    let stdout = s(got(provided, key).get("stdout"));
+    if let Some(v) = parse_teldrive_version(&stdout) {
+        return v;
+    }
+    cur_version(kv)
+}
+
+/// 探测有没有拿到真实版本（而不是回退值）。自动检测只在拿到真实版本时回写 kv。
+pub(crate) fn version_probed(provided: &Value, key: &str) -> bool {
+    parse_teldrive_version(&s(got(provided, key).get("stdout"))).is_some()
+}
+
+/// 打开面板时该不该顺手查一次上游。
+///
+/// 三条门槛：开了开关、宿主给了时间、已部署。之后 24h 内查过就不再查；上次失败
+/// （断网、超时）另记 `err_unix`，1h 内不重试 —— 否则每开一次面板都要陪它超时两秒。
+pub(crate) fn auto_check_due(form: &Value, kv: &Value, now: u64) -> bool {
+    if now == 0 || !fbool(form, "auto_check_update") {
+        return false;
+    }
+    let st = kv_state(kv);
+    if s(st.get("root")).is_empty() {
+        return false;
+    }
+    let upd = st.get("upd").cloned().unwrap_or(Value::Null);
+    let last = upd
+        .get("checked_unix")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let err = upd.get("err_unix").and_then(|v| v.as_u64()).unwrap_or(0);
+    if err > 0 && now.saturating_sub(err) < AUTO_CHECK_BACKOFF_SECS {
+        return false;
+    }
+    if last > 0 && now.saturating_sub(last) < AUTO_CHECK_INTERVAL_SECS {
+        return false;
+    }
+    true
+}
+
+/// 把一次检查的结果写进 `_state`：版本记真实值，`upd` 整块替换（旧字段一律作废）。
+pub(crate) fn checked_op(kv: &Value, ver: Option<&str>, upd: Value) -> Value {
+    let ver = ver.map(|v| v.to_string());
+    state_op(kv, move |m| {
+        if let Some(v) = ver {
+            m.insert("version".to_string(), json!(v));
+        }
+        m.insert("upd".to_string(), upd);
+    })
+}
+
+/// 检查失败（离线、超时、上游不是 release）时的写回：只记退避，不动版本与上次结果。
+pub(crate) fn failed_op(kv: &Value, ver: Option<&str>, now: u64) -> Value {
+    let ver = ver.map(|v| v.to_string());
+    state_op(kv, move |m| {
+        if let Some(v) = ver {
+            m.insert("version".to_string(), json!(v));
+        }
+        let mut upd = m
+            .get("upd")
+            .and_then(|v| v.as_object())
+            .cloned()
+            .unwrap_or_default();
+        upd.insert("err_unix".to_string(), json!(now));
+        m.insert("upd".to_string(), Value::Object(upd));
+    })
 }
 
 fn paths_of(kv: &Value) -> Paths {
@@ -240,6 +394,16 @@ fn port_of(kv: &Value) -> u16 {
         .filter(|n| *n > 0 && *n < 65_536)
         .map(|n| n as u16)
         .unwrap_or(8080)
+}
+
+/// kv 里记的 teldrive 进程 pid。句柄随宿主重启丢了之后，只有它能停掉残留进程；
+/// 0 表示「记录里没有」，不能拿来当「是我们起的」的依据。
+pub(crate) fn pid_in_kv(kv: &Value) -> u64 {
+    kv_state(kv)
+        .get("proc")
+        .and_then(|p| p.get("pid"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0)
 }
 
 fn join(dir: &str, name: &str) -> String {
@@ -308,23 +472,30 @@ pub fn on_check(id: u64, rq: &Rq) -> Value {
     let step = state_s(&rq.state, "step");
     let kv = kv_pick(rq);
     match step.as_str() {
-        "" => {
-            let p = paths_of(&kv);
-            need(
-                id,
-                json!({ "step": "api", "kv": kv, "tmp": p.tmp }),
-                vec![
-                    need_item("env.info", "env", json!({})),
-                    need_item("kv.get_all", "kv", json!({})),
-                    need_item(
-                        "http.text",
-                        "api",
-                        json!({ "url": API, "timeout_ms": 15000 }),
-                    ),
-                ],
-            )
-        }
+        // 第一轮只问「上游是什么」。这里绝不能算 tmp：kv 还没回来，root 是空串，
+        // `Paths::new("")` 拼出来就是相对路径 "tmp"，会把校验文件写到 RCGUI 的
+        // 工作目录里（0.4.2 的 bug）。
+        "" => need(
+            id,
+            json!({ "step": "api", "kv": kv }),
+            vec![
+                need_item("env.info", "env", json!({})),
+                need_item("kv.get_all", "kv", json!({})),
+                need_item(
+                    "http.text",
+                    "api",
+                    json!({ "url": API, "timeout_ms": 15000 }),
+                ),
+            ],
+        ),
+
         "api" => {
+            // 没部署就没有「当前版本」可比，先拦住：后面探测一个不存在的 exe，
+            // 报出来的错跟用户真正该做的事（先部署一次）没关系。
+            let p = paths_of(&kv);
+            if p.root.is_empty() {
+                return fail(id, &t("upd.not_deployed"));
+            }
             if let Some(e) = got_err(&rq.provided, "api") {
                 return fail(id, &f(&t("upd.api_fail"), &[&e]));
             }
@@ -333,12 +504,7 @@ pub fn on_check(id: u64, rq: &Rq) -> Value {
             if code != 200 {
                 return fail(id, &f(&t("upd.api_http"), &[&code.to_string()]));
             }
-            let body = resp
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+            let parsed: Value = serde_json::from_str(&s(resp.get("body"))).unwrap_or(Value::Null);
             let arch = arch_of(&got(&rq.provided, "env"));
             let cur = cur_version(&kv);
             let rel = match parse_release(&parsed, &arch) {
@@ -347,115 +513,102 @@ pub fn on_check(id: u64, rq: &Rq) -> Value {
                     let latest = s(parsed.get("tag_name"))
                         .trim_start_matches('v')
                         .to_string();
-                    let body = progress_body(
-                        &cur,
-                        &latest,
-                        f(&t("upd.unsupported"), &[&latest, &arch]),
-                        "warn",
-                    );
                     return done_ops(
                         id,
-                        vec![upd_op(&kv, &latest, false, "")],
-                        with_enabled(body, false),
+                        Vec::new(),
+                        with_enabled(
+                            progress_body(
+                                &cur,
+                                &latest,
+                                f(&t("upd.unsupported"), &[&latest, &arch]),
+                                "warn",
+                            ),
+                            false,
+                        ),
                     );
                 }
                 Err(e) => return fail(id, &e),
             };
-            if !ver_gt(&rel.ver, &cur) {
-                return done_ops(
-                    id,
-                    vec![upd_op(&kv, &rel.ver, false, "")],
-                    with_enabled(
-                        progress_body(&cur, &rel.ver, f(&t("upd.up_to_date"), &[&cur]), "ok"),
-                        false,
-                    ),
-                );
-            }
-            let tmp = s(rq.state.get("tmp"));
+            // 校验文件走 http.text 在内存里核对：不建 tmp、不下载到盘上，一个字节都不写。
             need(
                 id,
-                json!({ "step": "sums", "kv": kv, "rel": {
-                    "ver": rel.ver, "zip": rel.zip, "sums_url": rel.sums_url, "arch": arch
-                }, "tmp": tmp }),
+                json!({ "step": "report", "kv": kv, "rel": {
+                    "ver": rel.ver, "zip": rel.zip, "sums_url": rel.sums_url, "html": rel.html
+                }}),
                 vec![
-                    need_item("fs.mkdir", "mk", json!({ "path": tmp })),
+                    need_item("fs.meta", "exe", json!({ "path": p.teldrive_exe() })),
+                    probe_version_need(&p),
                     need_item(
-                        "http.download",
+                        "http.text",
                         "sums",
-                        json!({ "url": rel.sums_url, "dest": join(&tmp, SUMS_ASSET),
-                                "max_bytes": MAX_TEXT }),
+                        json!({ "url": rel.sums_url, "timeout_ms": 15000 }),
                     ),
                 ],
             )
         }
-        "sums" => {
-            let tmp = s(rq.state.get("tmp"));
-            if got_err(&rq.provided, "sums").is_some() {
-                let latest = s(rq.state.get("rel").and_then(|r| r.get("ver")));
-                let cur = cur_version(&kv);
-                let body =
-                    progress_body(&cur, &latest, f(&t("upd.no_checksum"), &[&latest]), "warn");
-                return done_ops(
-                    id,
-                    vec![upd_op(&kv, &latest, false, "")],
-                    with_enabled(body, false),
-                );
-            }
-            need(
-                id,
-                json!({ "step": "report", "kv": kv, "rel": rq.state.get("rel").cloned().unwrap_or(Value::Null), "tmp": tmp }),
-                vec![need_item(
-                    "fs.read_text",
-                    "txt",
-                    json!({ "path": join(&tmp, SUMS_ASSET), "max_bytes": MAX_TEXT }),
-                )],
-            )
-        }
+
         "report" => {
             let rel = rq.state.get("rel").cloned().unwrap_or(Value::Null);
             let latest = s(rel.get("ver"));
             let zip = s(rel.get("zip"));
-            let cur = cur_version(&kv);
-            if let Some(e) = got_err(&rq.provided, "txt") {
-                let body = progress_body(
-                    &cur,
-                    &latest,
-                    f(&t("upd.no_checksum"), &[&latest, &e]),
-                    "warn",
-                );
-                return done_ops(
-                    id,
-                    vec![upd_op(&kv, &latest, false, "")],
-                    with_enabled(body, false),
-                );
+            let html = s(rel.get("html"));
+            if !file_ready(&rq.provided, "exe") {
+                return fail(id, &t("upd.not_deployed"));
             }
-            let text = s(got(&rq.provided, "txt").get("text"));
-            match checksum_of(&text, &zip) {
-                Some(sum) => {
-                    let mut body =
-                        progress_body(&cur, &latest, f(&t("upd.have_new"), &[&latest, &cur]), "ok");
-                    body["hints"] = json!({ "hint_upd": f(&t("upd.hint.trusted"), &[&latest]) });
-                    done_ops(
-                        id,
-                        vec![upd_op(&kv, &latest, true, &sum)],
-                        with_enabled(body, true),
-                    )
-                }
-                None => {
-                    let body = progress_body(
-                        &cur,
-                        &latest,
-                        f(&t("upd.no_checksum_line"), &[&zip]),
-                        "warn",
-                    );
-                    done_ops(
-                        id,
-                        vec![upd_op(&kv, &latest, false, "")],
-                        with_enabled(body, false),
-                    )
-                }
+            // 版本以本机 exe 自己报的为准：kv 里的号可能是上次升级中断留下的。
+            let cur = detected_version(&rq.provided, "ver", &kv);
+            let now = now_unix(&rq.now);
+            let checked = now_local(&rq.now);
+            let err = got_err(&rq.provided, "sums");
+            let sum = if err.is_some() {
+                None
+            } else {
+                checksum_of(&s(got(&rq.provided, "sums").get("body")), &zip)
+            };
+            let trusted = sum.is_some();
+            let sha = sum.unwrap_or_default();
+            let op = checked_op(
+                &kv,
+                Some(cur.as_str()),
+                json!({
+                    "latest": latest,
+                    "trusted": trusted,
+                    "sha256": sha,
+                    "checked_at": checked,
+                    "checked_unix": now,
+                    "release_url": html,
+                }),
+            );
+            let can_update = trusted && ver_gt(&latest, &cur);
+            let (status, lamp) = if !trusted {
+                // 修复 0.4.2 的 `{1}` 缺失：文案有两个占位符，必须两个都填。
+                let why = match err {
+                    Some(e) => e,
+                    None => f(&t("upd.no_checksum_line"), &[&zip]),
+                };
+                (f(&t("upd.no_checksum"), &[&latest, &why]), "warn")
+            } else if can_update {
+                (f(&t("upd.have_new"), &[&latest, &cur]), "ok")
+            } else {
+                (f(&t("upd.up_to_date"), &[&cur]), "ok")
+            };
+            let toast_level = if trusted { "info" } else { "warn" };
+            let mut body = json!({
+                "status": &status,
+                "lamp": lamp,
+                "values": {
+                    "cur_version": &cur,
+                    "deployed_version": &cur,
+                    "latest_version": &latest,
+                },
+                "toast": { "level": toast_level, "message": &status },
+            });
+            if can_update {
+                body["hints"] = json!({ "hint_upd": f(&t("upd.hint.trusted"), &[&latest]) });
             }
+            done_ops(id, vec![op], with_enabled(body, can_update))
         }
+
         _ => fail(id, &t("action.unknown")),
     }
 }
@@ -507,6 +660,10 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             plan.arch = arch_of(&got(&rq.provided, "env"));
             let cur = cur_version(&kv);
             plan.ver = cur.clone();
+            // 没部署过就没有 exe 可换，先去「部署」页装一次。
+            if p.root.is_empty() {
+                return fail(id, &t("upd.not_deployed"));
+            }
             if let Some(e) = got_err(&rq.provided, "api") {
                 return fail(id, &f(&t("upd.api_fail"), &[&e]));
             }
@@ -515,11 +672,7 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             if code != 200 {
                 return fail(id, &f(&t("upd.api_http"), &[&code.to_string()]));
             }
-            let body = resp
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+            let body = s(resp.get("body"));
             let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
             let rel = match parse_release(&parsed, &plan.arch) {
                 Ok(Some(r)) => r,
@@ -543,19 +696,6 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 }
                 Err(e) => return fail(id, &e),
             };
-            let tag = rel.tag.clone();
-            if !ver_gt(&rel.ver, &cur) {
-                return done_ops(
-                    id,
-                    vec![upd_op(&kv, &rel.ver, false, "")],
-                    with_enabled(
-                        progress_body(&cur, &rel.ver, f(&t("upd.up_to_date"), &[&cur]), "ok"),
-                        false,
-                    ),
-                );
-            }
-            // 不要求先点过「检查新版本」：升级自己下载校验文件，自己比对。
-            let _ = tag;
             plan.zip = rel.zip.clone();
             plan.zip_url = rel.zip_url.clone();
             plan.sums_url = rel.sums_url.clone();
@@ -565,6 +705,24 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             plan.bak = join(&p.bin, "teldrive.exe.bak");
             plan.ver = rel.ver.clone();
             plan.sha = String::new();
+            // 先问一句本机 exe 自己的版本：kv 里的号只代表「上次记下的」，换了 exe
+            // 或上次升级中断后就不可信。多这一轮换来两件事：真的是最新时不再重装，
+            // 盘上比上游还新时不拿旧包去覆盖。
+            need(id, state_at("ver", &kv, &plan), vec![probe_version_need(&p)])
+        }
+        "ver" => {
+            let cur = detected_version(&rq.provided, "ver", &kv);
+            if !ver_gt(&plan.ver, &cur) {
+                return done_ops(
+                    id,
+                    vec![upd_op(&kv, &plan.ver, false, "")],
+                    with_enabled(
+                        progress_body(&cur, &plan.ver, f(&t("upd.up_to_date"), &[&cur]), "ok"),
+                        false,
+                    ),
+                );
+            }
+            // 不要求先点过「检查新版本」：升级自己下载校验文件，自己比对。
             need(
                 id,
                 state_at("dl", &kv, &plan),
@@ -738,8 +896,23 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             plan.owned = !plan.handle.is_empty() && running;
             plan.was_running = running || open;
             if open && !plan.owned {
-                // 端口有人监听，但本机没有我们这次的句柄：那是别人的进程，不碰。
-                return fail(id, &f(&t("upd.external"), &[&port_of(&kv).to_string()]));
+                // 端口有人监听，但这次没有句柄。可能是本插件上一个 RCGUI 会话起的
+                // 进程：句柄随宿主重启丢了，kv 里的 pid 还在。pid 也没有就说明不是
+                // 我们起的，绝不按 pid 猜着杀（pid 会被系统复用）。
+                let kv_pid = pid_in_kv(&kv);
+                if kv_pid == 0 {
+                    return fail(id, &f(&t("upd.external"), &[&port_of(&kv).to_string()]));
+                }
+                return need(
+                    id,
+                    state_at("stopped_pid", &kv, &plan),
+                    vec![crate::svc::kill_need(
+                        "stop_pid",
+                        kv_pid,
+                        &p.teldrive_exe(),
+                        &p.log_file,
+                    )],
+                );
             }
             if plan.owned {
                 need(
@@ -754,6 +927,38 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             } else {
                 replace_need(id, &kv, &plan)
             }
+        }
+        // 句柄没了、按 pid 核对停止：PowerShell 只在那个 pid 的映像路径确实是本插件
+        // 的 teldrive.exe 时才 taskkill 并回 KILLED，否则回 SKIP 什么都不做。
+        "stopped_pid" => {
+            let port = port_of(&kv).to_string();
+            let run = got(&rq.provided, "stop_pid");
+            let killed = got_err(&rq.provided, "stop_pid").is_none()
+                && s(run.get("stdout")).contains("KILLED");
+            if !killed {
+                return fail(id, &f(&t("upd.stop_pid_fail"), &[&port]));
+            }
+            need(
+                id,
+                state_at("stopped_pid_verify", &kv, &plan),
+                vec![need_item(
+                    "net.port_open",
+                    "port2",
+                    json!({ "port": port_of(&kv), "timeout_ms": 1500 }),
+                )],
+            )
+        }
+        "stopped_pid_verify" => {
+            if got(&rq.provided, "port2")
+                .get("open")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+            {
+                // taskkill 说杀了，端口却还通：多半杀错了，或者它自己又起来了。
+                // 这时候覆盖 exe 会写出半个文件，停在这里。
+                return fail(id, &f(&t("upd.stop_pid_fail"), &[&port_of(&kv).to_string()]));
+            }
+            replace_need(id, &kv, &plan)
         }
         "stopped" => {
             if let Some(e) = got_err(&rq.provided, "stop") {
@@ -791,6 +996,10 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 return rollback(id, &kv, &plan, "upd.start_fail", false);
             }
             plan.new_handle = s(got(&rq.provided, "started").get("handle"));
+            plan.new_pid = got(&rq.provided, "started")
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             if plan.new_handle.is_empty() {
                 // exe 已经换掉了，但拿不到句柄：既停不掉新进程，也不能断定端口上是它。
                 // 这时按「回滚」处理会再起一份旧进程跟它抢端口，所以只如实报告。
@@ -871,22 +1080,35 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
             } else {
                 (f(&t("upd.done_warn"), &[&plan.ver, &warn]), "warn")
             };
-            let mut body = progress_body(&plan.ver, &plan.ver, text, lamp);
+            let level = if lamp == "ok" { "info" } else { "warn" };
+            let mut body = json!({
+                "status": &text,
+                "lamp": lamp,
+                "values": {
+                    "cur_version": &plan.ver,
+                    "deployed_version": &plan.ver,
+                    "latest_version": &plan.ver,
+                },
+                "toast": { "level": level, "message": &text },
+            });
+            // 0.4.2 这里漏了参数：`upd.hint.trusted` 要一个版本号，不传就在面板上
+            // 原样显示 `{0}`。
             if plan.zip_path.is_empty() {
-                body["hints"] = json!({ "hint_upd": t("upd.hint.trusted") });
+                body["hints"] = json!({ "hint_upd": f(&t("upd.hint.trusted"), &[&plan.ver]) });
             }
             let ver = plan.ver.clone();
-            let handle = plan.new_handle.clone();
             // 新进程要是没停掉就不能把句柄丢掉：否则它还活着，插件却认不出来了。
+            // pid 也一起写回：宿主重启后句柄全失效，只剩它能停掉这个进程。
             let running = plan.was_running || !warn.is_empty();
+            let proc = if running {
+                proc_state(&plan.new_handle, plan.new_pid)
+            } else {
+                Value::Null
+            };
             let kv2 = kv.clone();
             let ops = vec![state_op(&kv2, move |m| {
                 m.insert("version".to_string(), json!(ver));
-                if running {
-                    m.insert("proc".to_string(), json!({ "handle": handle }));
-                } else {
-                    m.insert("proc".to_string(), Value::Null);
-                }
+                m.insert("proc".to_string(), proc);
                 m.insert("upd".to_string(), json!({}));
             })];
             done_ops(id, ops, body)
@@ -946,6 +1168,10 @@ pub fn on_update(id: u64, rq: &Rq) -> Value {
                 return rb_failed(id, &plan, "upd.rolled_broken_start");
             }
             plan.new_handle = h;
+            plan.new_pid = got(&rq.provided, "started")
+                .get("pid")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
             finalize_rollback(id, &kv, &plan, true)
         }
         _ => fail(id, &t("action.unknown")),
@@ -1040,8 +1266,16 @@ fn started_unknown(id: u64, plan: &Plan) -> Value {
     done(id, body)
 }
 
+/// 写回 `_state.proc`。pid 为 0（旧宿主没给）时只写句柄，别塞一个假 pid 进去。
+fn proc_state(handle: &str, pid: u64) -> Value {
+    if pid > 0 {
+        json!({ "handle": handle, "pid": pid })
+    } else {
+        json!({ "handle": handle })
+    }
+}
+
 fn finalize_rollback(id: u64, kv: &Value, plan: &Plan, started: bool) -> Value {
-    let (_cur, _latest) = (plan.ver.clone(), plan.ver.clone());
     let status = if plan.was_running && started {
         f(&t("upd.rolled_running"), &[&plan.stage_sha])
     } else {
@@ -1055,14 +1289,14 @@ fn finalize_rollback(id: u64, kv: &Value, plan: &Plan, started: bool) -> Value {
     // 之后用户点停止会被拒，再次升级也会以为「端口上的不是自己的」而拒绝。
     // 没重启成功（或本来就没在跑）时不要动 proc，别把仍然有效的旧句柄抹掉。
     let keep = if plan.was_running && started && !plan.new_handle.is_empty() {
-        Some(plan.new_handle.clone())
+        Some(proc_state(&plan.new_handle, plan.new_pid))
     } else {
         None
     };
     let kv2 = kv.clone();
     let ops = vec![state_op(&kv2, move |m| {
-        if let Some(h) = keep {
-            m.insert("proc".to_string(), json!({ "handle": h }));
+        if let Some(proc) = keep {
+            m.insert("proc".to_string(), proc);
         }
         m.insert("upd".to_string(), json!({}));
     })];
@@ -1122,6 +1356,14 @@ mod tests {
         /// 本次 proc.start 铸出来的句柄：它对应的进程是活的，跟升级前在不在跑无关
         started_handle: Option<String>,
         health_ok: bool,
+        /// 本机 `teldrive.exe version` 的输出（空串 = 探测失败）
+        version_out: String,
+        /// PowerShell 核对 pid 之后回什么：`KILLED` / `SKIP`
+        kill_out: String,
+        /// `fs.meta` 说 exe 在不在
+        exe_exists: bool,
+        /// 取校验文件（http.text）时是否失败
+        sums_fail: bool,
         copy_fails: Vec<String>,
         calls: Vec<String>,
         /// 每次 `proc.start` 的完整参数：用来断言 `keep_on_exit` 跟着「随软件启停」走。
@@ -1153,6 +1395,10 @@ mod tests {
                 stop_true_times: usize::MAX,
                 started_handle: None,
                 health_ok: true,
+                version_out: String::new(),
+                kill_out: "KILLED".to_string(),
+                exe_exists: true,
+                sums_fail: false,
                 copy_fails: vec![],
                 calls: vec![],
                 start_params: vec![],
@@ -1171,9 +1417,27 @@ mod tests {
             match cap {
                 "env.info" => json!({ "arch": "x86_64", "data_dir": "C:\\data" }),
                 "kv.get_all" => json!({ "_state": self.kv }),
-                "http.text" => json!({
-                    "status": 200,
-                    "body": release_json(&self.zip_name, &format!("v{NEW_VER}")),
+                "http.text" => {
+                    let url = s(params.get("url"));
+                    if url.ends_with(SUMS_ASSET) {
+                        if self.sums_fail {
+                            Fake::err("模拟超时")
+                        } else {
+                            json!({ "status": 200, "body": self.sums })
+                        }
+                    } else if url.contains("api.github.com") {
+                        json!({
+                            "status": 200,
+                            "body": release_json(&self.zip_name, &format!("v{NEW_VER}")),
+                        })
+                    } else {
+                        json!({ "status": 200, "body": "ok" })
+                    }
+                }
+                "fs.meta" => json!({
+                    "exists": self.exe_exists,
+                    "is_file": true,
+                    "size": if self.exe_exists { 1024 } else { 0 },
                 }),
                 "fs.mkdir" | "fs.remove" => json!({ "ok": true }),
                 "http.download" => {
@@ -1248,11 +1512,30 @@ mod tests {
                         json!({ "handle": h, "pid": 4343 })
                     }
                 }
-                "proc.run" => json!({
-                    "code": if self.health_ok { 0 } else { 1 },
-                    "stdout": if self.health_ok { "READY 200 ok" } else { "TIMEOUT" },
-                    "stderr": "",
-                }),
+                "proc.run" => {
+                    let args = params
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .cloned()
+                        .unwrap_or_default();
+                    let script = format!("{args:?}");
+                    if args.iter().any(|a| a.as_str() == Some("version")) {
+                        json!({ "code": 0, "stdout": self.version_out, "stderr": "" })
+                    } else if script.contains("taskkill") {
+                        // 真实脚本只在映像路径确实是本插件的 exe 时才回 KILLED；
+                        // 回 KILLED 之后端口就不再通。
+                        if self.kill_out.contains("KILLED") {
+                            self.port_open = false;
+                        }
+                        json!({ "code": 0, "stdout": self.kill_out, "stderr": "" })
+                    } else {
+                        json!({
+                            "code": if self.health_ok { 0 } else { 1 },
+                            "stdout": if self.health_ok { "READY 200 ok" } else { "TIMEOUT" },
+                            "stderr": "",
+                        })
+                    }
+                }
                 "net.port_open" => json!({ "open": self.port_open }),
                 other => panic!("unexpected capability in test: {other}"),
             }
@@ -1590,6 +1873,7 @@ mod tests {
             form: Value::Null,
             provided: Value::Null,
             state: Value::Null,
+            now: Value::Null,
         };
         let out = on_update(1, &rq);
         let need = out
@@ -1813,5 +2097,161 @@ mod tests {
             "回滚重启同样不能留活口: {:?}",
             rb.start_params
         );
+    }
+
+    // ---------------- 0.4.3：真实版本、零落盘检查、按 pid 核验停服 ----------------
+
+    #[test]
+    fn teldrive_version_output_is_parsed_in_the_shapes_upstream_uses() {
+        assert_eq!(
+            parse_teldrive_version("teldrive 2.0.14\n- commit: 1a2b3c4\n").as_deref(),
+            Some("2.0.14")
+        );
+        assert_eq!(
+            parse_teldrive_version("teldrive v2.0.19").as_deref(),
+            Some("2.0.19")
+        );
+        assert_eq!(
+            parse_teldrive_version("Version: 2.1.7").as_deref(),
+            Some("2.1.7")
+        );
+        // 认不出来的输出宁可返回 None：版本号错了会拿旧包去覆盖盘上更新的 exe。
+        assert_eq!(parse_teldrive_version("teldrive dev"), None);
+        assert_eq!(parse_teldrive_version(""), None);
+        assert_eq!(parse_teldrive_version("teldrive 2"), None);
+    }
+
+    #[test]
+    fn a_check_uses_the_real_local_version_and_writes_nothing() {
+        let mut f = Fake::new();
+        f.version_out = "teldrive 2.0.19\n- commit: deadbeef\n".to_string();
+        // 上游 9.9.9 比本机 2.0.19 新；kv 里记的是 2.0.0，不能被它带偏。
+        let out = drive(&mut f, "check_update");
+        let body = body_of(&out);
+        assert_eq!(
+            body.get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        assert_eq!(
+            body.get("values")
+                .and_then(|v| v.get("cur_version"))
+                .and_then(|v| v.as_str()),
+            Some("2.0.19")
+        );
+        assert!(status_of(&out).contains(NEW_VER));
+        // 零落盘：下载、建目录、复制一个都不许出现。
+        for cap in ["http.download", "fs.mkdir", "fs.remove", "fs.copy"] {
+            assert!(!f.calls.iter().any(|c| c == cap), "{cap}: {:?}", f.calls);
+        }
+        // 写回的是真实版本，不是 kv 里的旧值。
+        let ops = format!("{:?}", out.get("ops"));
+        assert!(
+            ops.contains("2.0.19"),
+            "ops should record the detected version: {ops}"
+        );
+    }
+
+    #[test]
+    fn a_check_that_cannot_read_the_checksum_file_fills_every_placeholder() {
+        let mut f = Fake::new();
+        f.version_out = "teldrive 2.0.0".to_string();
+        f.sums_fail = true;
+        let out = drive(&mut f, "check_update");
+        let status = status_of(&out);
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("warn")
+        );
+        assert!(
+            !status.contains("{1}"),
+            "status still has a placeholder: {status}"
+        );
+        assert!(status.contains("模拟超时"), "status was {status}");
+    }
+
+    #[test]
+    fn a_check_on_an_undeployed_machine_says_so_without_probing() {
+        let mut f = Fake::new();
+        f.kv = json!({ "root": "", "port": 8080 });
+        let out = drive(&mut f, "check_update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("err")
+        );
+        assert!(
+            status_of(&out).contains("部署"),
+            "status was {}",
+            status_of(&out)
+        );
+        // 只问了上游是什么：没有去探测一个不存在的 exe，也没有碰文件。
+        assert!(!f.calls.iter().any(|c| c == "proc.run"), "{:?}", f.calls);
+        assert!(!f.calls.iter().any(|c| c == "http.download"), "{:?}", f.calls);
+    }
+
+    #[test]
+    fn an_upgrade_stops_a_leftover_process_by_verified_pid_and_keeps_the_new_one() {
+        let mut f = Fake::new();
+        f.port_open = true;
+        f.running = false;
+        // RCGUI 重启过：句柄没了，只剩上次记下的 pid。
+        f.kv = json!({ "root": "C:\\data\\plugins\\teldrive", "port": 8080,
+                       "version": "2.0.0", "proc": { "pid": 4711 } });
+        let out = drive(&mut f, "update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        // 停残留进程走的是「先核对映像路径」的 proc.run，不是直接 taskkill。
+        assert!(f.calls.iter().any(|c| c == "proc.run"), "{:?}", f.calls);
+        // 新进程的句柄和 pid 一起写回：下次 RCGUI 重启后「停止」还停得掉。
+        let ops = format!("{:?}", out.get("ops"));
+        assert!(ops.contains("4343"), "new pid lost: {ops}");
+        assert!(
+            !handles_in_ops(&out).is_empty(),
+            "handle lost: {ops}"
+        );
+    }
+
+    #[test]
+    fn an_upgrade_refuses_when_the_recorded_pid_is_not_our_exe() {
+        let mut f = Fake::new();
+        f.port_open = true;
+        f.running = false;
+        f.kill_out = "SKIP".to_string();
+        f.kv = json!({ "root": "C:\\data\\plugins\\teldrive", "port": 8080,
+                       "version": "2.0.0", "proc": { "pid": 4711 } });
+        let out = drive(&mut f, "update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("err"),
+            "{}",
+            status_of(&out)
+        );
+        // 只做了暂存与备份那两次复制：exe 一动没动。
+        assert_eq!(copy_calls(&f), 2, "{:?}", f.calls);
+        assert!(!format!("{:?}", out.get("ops")).contains(NEW_VER));
+    }
+
+    #[test]
+    fn an_upgrade_is_skipped_when_the_local_exe_is_already_that_version() {
+        let mut f = Fake::new();
+        f.port_open = true;
+        f.version_out = format!("teldrive {NEW_VER}\n- commit: abc\n");
+        f.kv = json!({ "root": "C:\\data\\plugins\\teldrive", "port": 8080,
+                       "version": "2.0.0", "proc": { "handle": "teldrive#1" } });
+        let out = drive(&mut f, "update");
+        assert_eq!(
+            body_of(&out).get("lamp").and_then(|v| v.as_str()),
+            Some("ok"),
+            "{}",
+            status_of(&out)
+        );
+        assert!(status_of(&out).contains(NEW_VER));
+        assert!(!f.calls.iter().any(|c| c == "http.download"), "{:?}", f.calls);
+        assert!(!f.calls.iter().any(|c| c == "fs.copy"), "{:?}", f.calls);
     }
 }

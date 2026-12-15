@@ -1,6 +1,6 @@
 [package]
 name = "rcgui-plugin-teldrive"
-version = "0.4.2"
+version = "0.4.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/h897105167/rcgui-plugin-teldrive"

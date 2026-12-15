@@ -176,7 +176,18 @@ function run(action, opt = {}) {
       case 'fs.copy':
       case 'fs.unzip':
         return { ok: true, files: 1 };
-      case 'proc.run':
+      case 'proc.run': {
+        // 本机真实版本：teldrive.exe version 的输出。
+        if ((p.args || []).includes('version')) {
+          return { code: 0, stdout: opt.version ?? 'teldrive 2.0.14\n- commit: 1a2b3c4\n', stderr: '' };
+        }
+        const script = JSON.stringify(p.args || []);
+        if (script.includes('taskkill')) {
+          // 真实脚本只在那个 pid 的映像路径确实是本插件的 exe 时才回 KILLED。
+          if (opt.killSkip) return { code: 0, stdout: 'SKIP', stderr: '' };
+          server = false;
+          return { code: 0, stdout: 'KILLED', stderr: '' };
+        }
         return {
           code: opt.rollback && k === 'health' ? 1 : 0,
           stdout:
@@ -187,6 +198,7 @@ function run(action, opt = {}) {
               : 'hex=' + 'a'.repeat(64) + '\nb64=' + 'b'.repeat(44) + '\n',
           stderr: '',
         };
+      }
       case 'proc.start': {
         starts.push(p);
         if (p.program.endsWith('postgres.exe')) pg = true;
@@ -202,22 +214,32 @@ function run(action, opt = {}) {
       }
       case 'proc.status':
         return { running: live.has(p.handle), known: live.has(p.handle), pid: 9421 };
-      case 'http.text':
-        return p.url.includes('api.github.com')
-          ? {
-              status: 200,
-              body: JSON.stringify({
-                tag_name: 'v9.9.9',
-                assets: [{ name }, { name: 'teldrive_checksums.txt' }],
-              }),
-            }
-          : { status: retries++ < (opt.unready || 0) ? 503 : 200, body: 'ok' };
+      case 'http.text': {
+        // 校验文件走内存（http.text）而不是下载到盘上：check_update 必须零落盘。
+        if (p.url.endsWith('teldrive_checksums.txt')) {
+          return opt.sumsFail ? { _error: 'simulated timeout' } : { status: 200, body: sum + '  ' + name + '\n' };
+        }
+        if (p.url.includes('api.github.com')) {
+          return opt.apiFail
+            ? { status: 503, body: '' }
+            : {
+                status: 200,
+                body: JSON.stringify({
+                  tag_name: 'v9.9.9',
+                  html_url: 'https://github.com/tgdrive/teldrive/releases/tag/v9.9.9',
+                  assets: [{ name }, { name: 'teldrive_checksums.txt' }],
+                }),
+              };
+        }
+        // 启动后的 /health/live：只有它用得上 unready 重试。
+        return { status: retries++ < (opt.unready || 0) ? 503 : 200, body: 'ok' };
+      }
       default:
         throw Error('unexpected ' + cap);
     }
   };
   for (let round = 1; round <= 16; round++) {
-    const msg = invoke({ action, form, provided, state, lang: 'zh' });
+    const msg = invoke({ action, form, provided, state, lang: 'zh', now: opt.now });
     if (msg.need?.length) {
       provided = {};
       state = msg.state;
@@ -556,5 +578,99 @@ test('inspect directory without starting service', 'state', { follow: 'true', mo
   assert(r.body.enabled.start);
   assert(!r.body.enabled.stop);
 });
+// ---------------- 0.4.3：检测与更新 teldrive 版本 ----------------
+test('check finds a newer release without touching the disk', 'check_update', {}, (r) => {
+  assert.equal(r.body.values.cur_version, '2.0.14', 'version must come from the exe');
+  assert.equal(r.body.values.latest_version, '9.9.9');
+  assert.equal(r.body.lamp, 'ok');
+  assert(r.body.enabled.update, 'a verified package may be installed');
+  assert.equal(r.kv._state.version, '2.0.14');
+  assert.equal(r.kv._state.upd.trusted, true);
+  assert.equal(r.kv._state.upd.checked_unix, 0, 'no now, no fake timestamp');
+  for (const cap of ['http.download', 'fs.mkdir', 'fs.remove', 'fs.copy', 'fs.write_text'])
+    assert(!r.calls.some((c) => c.cap === cap), 'check must not write: ' + cap);
+});
+test('check says "not deployed" instead of probing a missing exe', 'check_update', { empty: true }, (r) => {
+  assert.equal(r.body.lamp, 'err');
+  assert(!r.calls.some((c) => c.cap === 'proc.run'));
+  assert(!r.calls.some((c) => c.cap === 'http.download'));
+});
+test('check degrades to a warning when the checksum file is unreachable', 'check_update', { sumsFail: true }, (r) => {
+  assert.equal(r.body.lamp, 'warn');
+  assert(!r.body.status.includes('{1}'), 'placeholder left in: ' + r.body.status);
+  assert.equal(r.body.enabled.update, false);
+});
+test(
+  'upgrade stops a leftover instance by verified pid',
+  'update',
+  { follow: 'true', open: true, saved: { proc: { pid: 4242 } } },
+  (r) => {
+    started(r, false);
+    assert.equal(r.starts.length, 1);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the pid must be verified before killing',
+    );
+    assert(r.kv._state.proc.pid > 0, 'new pid kept');
+    assert(r.kv._state.proc.handle, 'new handle kept');
+  },
+);
+test(
+  'upgrade refuses when the recorded pid is not our exe',
+  'update',
+  { follow: 'true', open: true, killSkip: true, saved: { proc: { pid: 4242 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'err');
+    assert.equal(r.starts.length, 0);
+    assert(
+      !r.calls.some((c) => c.cap === 'fs.copy' && c.params.from.endsWith('teldrive.new.exe')),
+      'the exe must not be replaced',
+    );
+  },
+);
+test('refresh with now detects a newer version on every page', 'state', { now: 1700000000 }, (r) => {
+  assert(r.calls.some((c) => c.cap === 'http.text' && c.params.url.includes('api.github.com')));
+  assert(
+    r.calls.some((c) => c.cap === 'http.text' && c.params.url.endsWith('teldrive_checksums.txt')),
+    'the checksum must be verified before trusting the release',
+  );
+  assert.equal(r.kv._state.version, '2.0.14');
+  assert.equal(r.kv._state.upd.latest, '9.9.9');
+  assert.equal(r.kv._state.upd.trusted, true);
+  assert.equal(r.kv._state.upd.checked_unix, 1700000000);
+  const check = r.body.checks.find((c) => c.label.includes('版本'));
+  assert(check, 'version check missing');
+  assert.equal(check.ok, false);
+  assert(check.value.includes('9.9.9'));
+  assert(!r.body.toast, 'the automatic check must stay silent');
+});
+test(
+  'refresh within a day does not ask upstream again',
+  'state',
+  {
+    now: 1700003600,
+    saved: {
+      version: '2.0.14',
+      upd: { latest: '2.0.14', trusted: false, checked_at: '2023-11-14T22:13:20', checked_unix: 1700000000 },
+    },
+  },
+  (r) => {
+    assert(!r.calls.some((c) => c.cap === 'http.text'), 'no request within 24h');
+    assert(!r.calls.some((c) => c.cap === 'proc.run'));
+  },
+);
+test('a failed automatic check backs off for an hour', 'state', { now: 1700000000, apiFail: true }, (r) => {
+  assert.notEqual(r.body.lamp, 'err');
+  assert(!r.body.toast);
+  assert.equal(r.kv._state.upd.err_unix, 1700000000);
+});
+test(
+  'a failed automatic check is not retried within the hour',
+  'state',
+  { now: 1700000060, saved: { upd: { err_unix: 1700000000 } } },
+  (r) => {
+    assert(!r.calls.some((c) => c.cap === 'http.text'));
+  },
+);
 console.log({ passed, failures });
 process.exitCode = failures ? 1 : 0;

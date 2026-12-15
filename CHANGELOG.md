@@ -1,5 +1,45 @@
 # 更新记录
 
+## 0.4.3
+
+把「维护」页的版本升级补成一套能自己判断的机制：知道自己跑的是哪个版本、什么时候该问上游、重启 RCGUI 之后还停得掉升上去的那个进程。
+
+**真实版本探测**
+
+- 新增 `teldrive.exe version` 探测（8 秒超时）。`check_update`、`update` 和自动检测都按本机 exe 自报的版本判断，探测失败才回退 `kv._state.version` → 内置默认版本。
+- 盘上比上游还新时不再拿旧包覆盖；已经是目标版本时直接说「已是最新」，不重复下载。
+
+**检查新版本：内存校验、零写盘**
+
+- 修掉 0.4.2 的 `tmp` 相对路径缺陷：第一轮 `kv` 还没回来时 `root` 是空串，`Paths::new("")` 拼出来就是 `tmp`，于是校验文件被写进 RCGUI 的工作目录。现在校验文件走 `http.text` 在内存里核对，一个字节都不落盘。
+- 检查从 4 轮压到 3 轮：`env.info` + `kv.get_all` + release 接口 → `fs.meta` + 版本探测 + 校验文件 → 核 SHA256 并回写 `version` 与 `upd`（含 `checked_at` / `checked_unix` / `release_url`）。
+- 未部署时直接报「先部署」，不再去探测一个不存在的 exe。
+- 修掉 `upd.no_checksum` 漏传 `{1}` 的问题；检查结束有明确的 toast 与 `cur_version` / `deployed_version` / `latest_version`。
+
+**打开时自动检测**
+
+- 维护页新增开关 `auto_check_update`（默认开，「打开时自动检测新版本」）。
+- 打开面板（`state`）时，若距上次成功检查满 24 小时，就在同一轮里并行探测版本、取上游 release；有新版再补一轮官方校验文件，核过 SHA256 才写 `trusted`，结果写回 kv 并直接重画面板。
+- 网络失败/超时/非 200 静默退避 1 小时：不染红面板、不弹错误 toast，也不写假的版本号。
+- 宿主不给 `now`（旧宿主、只读刷新测试）或开关关闭时，一个请求都不发、一个字节都不写。
+
+**跨页版本提示**
+
+- 顶部公共检查区新增「teldrive 版本」，每一页都看得到：有可信新版时黄灯显示 `2.0.14 → 有新版 2.0.19（前往「维护」页升级）`；已是最新时显示版本号与「已是最新」；还没查过就只显示版本号。
+- 维护页的说明文字动态显示可升级目标与上次检查时间。
+
+**重启之后仍能升级、仍能停止**
+
+- 升级时端口有人监听但句柄已经随 RCGUI 重启丢失：若 kv 里记着 pid，先用 `Get-CimInstance` 核对映像路径确实是本插件的 `teldrive.exe` 再结束它，然后复探端口确认关闭，才替换 exe；核对不上（`SKIP`）或端口仍通时拒绝升级，绝不按 pid 猜着杀。
+- 升级与回滚重启后把新进程的 `pid` 一起写回 `_state.proc`：下次 RCGUI 重启后「停止」还停得掉。
+- 升级完成时同步刷新 `deployed_version` / `cur_version` / `latest_version` 并给出 toast；`upd.hint.trusted` 的占位符不再漏填。
+
+**默认部署版本与工程**
+
+- 新部署的 teldrive 默认版本升到 2.0.19（官方 release 附 `teldrive_checksums.txt`）。
+- `ci.yml` 在打包校验之后新增 `node scripts/check-deploy.mjs`：用 CI 刚编出来的 wasm 真跑一遍 WASI 端到端，并上传 `dist/teldrive-*.zip`。
+- 单元测试 45 条（版本解析、零落盘检查、按 pid 核验停服、pid 保留、自动检测与 24h 节流 / 1h 退避），`check-deploy.mjs` 55 条场景。
+
 ## 0.4.2
 
 把 0.4.1 里做好的配置分页与 teldrive 自身升级一起发出来，另外修了两件事。

@@ -130,7 +130,7 @@ fn panel(kv: &Value, port: u16, exe: bool, cfg: bool, running: bool, pg_open: bo
         values.insert("port".into(), json!(port));
         values.insert("deployed_version".into(), json!(ver.clone()));
     }
-    // 维护页：当前版本永远显示；latest_version 只在用户点过「检查新版本」之后有值，
+    // 维护页：当前版本永远显示；latest_version 只在检查过之后有值，
     // 升级按钮也只在「上游确实更新 + 拿到了可信校验值」时才亮。
     values.insert("cur_version".into(), json!(ver.clone()));
     let upd = kv_state(kv).get("upd").cloned().unwrap_or(Value::Null);
@@ -139,8 +139,16 @@ fn panel(kv: &Value, port: u16, exe: bool, cfg: bool, running: bool, pg_open: bo
         .get("trusted")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+    let checked_at = s(upd.get("checked_at"));
     values.insert("latest_version".into(), json!(latest));
     let can_update = exe && trusted && crate::update::ver_gt(&latest, &ver);
+    let is_latest = !latest.is_empty() && !crate::update::ver_gt(&latest, &ver);
+    // 「上次检查」没记下时间（旧宿主没传 now）时说清楚，别渲染成一对空括号。
+    let checked_show = if checked_at.is_empty() {
+        t("upd.checked_unknown")
+    } else {
+        checked_at.clone()
+    };
 
     let mut checks = vec![
         json!({ "label": t("deploy.file.teldrive"), "value": exe_file, "ok": exe }),
@@ -156,17 +164,37 @@ fn panel(kv: &Value, port: u16, exe: bool, cfg: bool, running: bool, pg_open: bo
             "ok": pg_open
         }));
     }
+    if exe {
+        // 版本放在公共 checks 区：不在「维护」页也要能一眼看到有没有新版。
+        let (value, ok) = if can_update {
+            (f(&t("upd.check_avail"), &[&ver, &latest]), false)
+        } else if is_latest && !checked_at.is_empty() {
+            (f(&t("upd.check_latest"), &[&ver]), true)
+        } else {
+            (ver.clone(), true)
+        };
+        checks.push(json!({ "label": t("upd.check_label"), "value": value, "ok": ok }));
+    }
 
     // 登录相关的按钮在 store::panel 里也判一次，两处共用同一套规则。
     let logged = !s(kv_state(kv).get("api_key")).is_empty();
     let (flow, need_pw) = crate::store::flow_of(kv);
+
+    // 维护页的说明文字：有可信新版时给出目标版本与上次检查时间，已是最新时也一样
+    // 告诉用户这个结论是什么时候得出的。
+    let mut hints = json!({ "hint_svc": t("hint.teldrive") });
+    if can_update {
+        hints["hint_upd"] = json!(f(&t("upd.hint.avail"), &[&latest, &ver, &checked_show]));
+    } else if exe && is_latest && !checked_at.is_empty() {
+        hints["hint_upd"] = json!(f(&t("upd.hint.latest"), &[&ver, &checked_at]));
+    }
 
     let mut body = json!({
         "status": status,
         "lamp": lamp,
         "values": Value::Object(values),
         "checks": checks,
-        "hints": { "hint_svc": t("hint.teldrive") },
+        "hints": hints,
         "enabled": {
             "deploy": true,
             "start": exe && cfg && !running,
@@ -232,20 +260,27 @@ pub fn on_state(id: u64, rq: &Rq) -> Value {
                     json!({ "port": pg_port_of(&kv), "timeout_ms": 500 }),
                 ));
             }
-            need(
-                id,
-                json!({ "step": "report", "kv": kv, "port": port }),
-                list,
-            )
+            // 打开时自动检测：只有开了开关、宿主给了时间、距上次检查够久时才多问这三个
+            // 能力。其余情况一个网络请求都不发、一个字节都不写，刷新仍是只读的。
+            let now = now_unix(&rq.now);
+            let auto = crate::update::auto_check_due(&rq.form, &kv, now);
+            let mut st = json!({ "step": "report", "kv": kv, "port": port });
+            if auto {
+                st["auto"] = json!({ "now": now });
+                list.push(need_item("env.info", "env", json!({})));
+                list.push(crate::update::probe_version_need(&p));
+                list.push(need_item(
+                    "http.text",
+                    "api",
+                    json!({ "url": crate::update::API, "timeout_ms": 4000 }),
+                ));
+            }
+            need(id, st, list)
         }
 
         "report" => {
             let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
-            let port = rq
-                .state
-                .get("port")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(DEFAULT_PORT as u64) as u16;
+            let port = state_port(&rq.state);
             let exe = got(&rq.provided, "exe")
                 .get("exists")
                 .and_then(|v| v.as_bool())
@@ -268,17 +303,172 @@ pub fn on_state(id: u64, rq: &Rq) -> Value {
                 .unwrap_or(false);
             // 端口通但没有句柄 = 进程是别人起的（例如手动跑的命令行）。
             let running = proc_running || (open && exe);
+            if rq.state.get("auto").is_some() {
+                return auto_report(id, rq, &kv, port, exe, cfg, running, pg_open);
+            }
             let mut body = panel(&kv, port, exe, cfg, running, pg_open);
             // 关掉面板再打开时，扫码那张图还在磁盘上、路径还记在 kv 里，
             // 所以照样挂上去 —— 否则用户刚扫一半，切个页面回来码就没了。
-            if !s(kv_state(&kv).get("login").and_then(|l| l.get("qr_url"))).is_empty() {
+            if qr_of(&kv) {
                 body = with_qr(body, &ctx(&kv).0);
             }
             done(id, body)
         }
 
+        // 自动检测发现有新版：这一轮才去取校验文件，核过 SHA256 才写 trusted。
+        "auto_sums" => {
+            let kv = rq.state.get("kv").cloned().unwrap_or(Value::Null);
+            let port = state_port(&rq.state);
+            let exe = state_bool(&rq.state, "exe");
+            let cfg = state_bool(&rq.state, "cfg");
+            let running = state_bool(&rq.state, "running");
+            let pg_open = state_bool(&rq.state, "pg_open");
+            let auto = rq.state.get("auto").cloned().unwrap_or(Value::Null);
+            let now = auto.get("now").and_then(|v| v.as_u64()).unwrap_or(0);
+            let checked = s(auto.get("checked"));
+            let latest = s(auto.get("latest"));
+            let ver = s(auto.get("ver"));
+            let zip = s(auto.get("zip"));
+            let html = s(auto.get("html"));
+            let probed = auto
+                .get("probed")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let sum = if got_err(&rq.provided, "sums").is_some() {
+                None
+            } else {
+                crate::update::checksum_of(&s(got(&rq.provided, "sums").get("body")), &zip)
+            };
+            let trusted = sum.is_some();
+            let op = crate::update::checked_op(
+                &kv,
+                if probed { Some(ver.as_str()) } else { None },
+                json!({
+                    "latest": latest,
+                    "trusted": trusted,
+                    "sha256": sum.unwrap_or_default(),
+                    "checked_at": checked,
+                    "checked_unix": now,
+                    "release_url": html,
+                }),
+            );
+            auto_finish(id, &kv, &op, port, exe, cfg, running, pg_open)
+        }
+
         _ => fail(id, &t("action.unknown")),
     }
+}
+
+fn state_port(st: &Value) -> u16 {
+    st.get("port")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(DEFAULT_PORT as u64) as u16
+}
+
+fn state_bool(st: &Value, key: &str) -> bool {
+    st.get(key).and_then(|v| v.as_bool()).unwrap_or(false)
+}
+
+fn qr_of(kv: &Value) -> bool {
+    !s(kv_state(kv).get("login").and_then(|l| l.get("qr_url"))).is_empty()
+}
+
+/// 打开面板时那次自动检查的结果。
+///
+/// 三条纪律：不弹错误 toast、不把面板灯染红、失败 1h 内不再问。上游有新版但没拿到
+/// 校验值时照实记 `trusted: false`（升级按钮不会亮），而不是当成「已是最新」。
+fn auto_report(
+    id: u64,
+    rq: &Rq,
+    kv: &Value,
+    port: u16,
+    exe: bool,
+    cfg: bool,
+    running: bool,
+    pg_open: bool,
+) -> Value {
+    let auto = rq.state.get("auto").cloned().unwrap_or(Value::Null);
+    let now = auto.get("now").and_then(|v| v.as_u64()).unwrap_or(0);
+    let checked = now_local(&rq.now);
+    // 探测到的真实版本才回写：探不到就把 kv 里的号留着，别改坏。
+    let probed = crate::update::version_probed(&rq.provided, "ver");
+    let ver = crate::update::detected_version(&rq.provided, "ver", kv);
+    let api = got(&rq.provided, "api");
+    let code = api.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
+    let parsed: Value = if code == 200 && got_err(&rq.provided, "api").is_none() {
+        serde_json::from_str(&s(api.get("body"))).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    let arch = crate::update::arch_of(&got(&rq.provided, "env"));
+    let parsed_rel = crate::update::parse_release(&parsed, &arch);
+    let Ok(Some(rel)) = parsed_rel else {
+        // 离线、超时、上游不是 release、没有本机架构的包：静默记退避，不惊动用户。
+        let op = crate::update::failed_op(kv, if probed { Some(ver.as_str()) } else { None }, now);
+        return auto_finish(id, kv, &op, port, exe, cfg, running, pg_open);
+    };
+    let version = if probed { Some(ver.as_str()) } else { None };
+    if !crate::update::ver_gt(&rel.ver, &ver) {
+        let op = crate::update::checked_op(
+            kv,
+            version,
+            json!({
+                "latest": rel.ver,
+                "trusted": false,
+                "sha256": "",
+                "checked_at": checked,
+                "checked_unix": now,
+                "release_url": rel.html,
+            }),
+        );
+        return auto_finish(id, kv, &op, port, exe, cfg, running, pg_open);
+    }
+    // 有新版：再要一轮官方校验文件，核过 SHA256 才算可信。
+    need(
+        id,
+        json!({
+            "step": "auto_sums",
+            "kv": kv,
+            "port": port,
+            "exe": exe,
+            "cfg": cfg,
+            "running": running,
+            "pg_open": pg_open,
+            "auto": {
+                "now": now,
+                "checked": checked,
+                "probed": probed,
+                "ver": ver,
+                "latest": rel.ver,
+                "zip": rel.zip,
+                "html": rel.html,
+            },
+        }),
+        vec![need_item(
+            "http.text",
+            "sums",
+            json!({ "url": rel.sums_url, "timeout_ms": 4000 }),
+        )],
+    )
+}
+
+/// 写回检查结果并重画面板。面板从「写完之后的 kv」渲染，版本行与升级按钮当轮就变。
+fn auto_finish(
+    id: u64,
+    kv: &Value,
+    op: &Value,
+    port: u16,
+    exe: bool,
+    cfg: bool,
+    running: bool,
+    pg_open: bool,
+) -> Value {
+    let view = state_view(op);
+    let mut body = panel(&view, port, exe, cfg, running, pg_open);
+    if qr_of(kv) {
+        body = with_qr(body, &ctx(kv).0);
+    }
+    done_ops(id, vec![op.clone()], body)
 }
 
 #[cfg(test)]
@@ -293,6 +483,12 @@ mod tests {
         running: bool,
         pg_running: bool,
         start_fails: bool,
+        /// 本机 `teldrive.exe version` 的输出（空串 = 探测失败）
+        version_out: String,
+        /// 上游 release 接口是否可用
+        api_ok: bool,
+        /// 官方校验文件内容
+        sums: String,
         keep: Vec<bool>,
         calls: Vec<String>,
     }
@@ -309,6 +505,9 @@ mod tests {
                 running: false,
                 pg_running: false,
                 start_fails: false,
+                version_out: String::new(),
+                api_ok: true,
+                sums: format!("{}  teldrive-9.9.9-windows-amd64.zip\n", "1".repeat(64)),
                 keep: Vec::new(),
                 calls: Vec::new(),
             }
@@ -340,7 +539,28 @@ mod tests {
                     }
                 }
                 "proc.status" => json!({ "running": self.running, "pid": 12 }),
-                "http.text" => json!({ "status": 200, "body": "ok" }),
+                "env.info" => json!({ "arch": "x86_64", "data_dir": "C:\\data" }),
+                "proc.run" => json!({ "code": 0, "stdout": self.version_out, "stderr": "" }),
+                "http.text" => {
+                    let url = s(p.get("url"));
+                    if url.ends_with(crate::update::SUMS_ASSET) {
+                        json!({ "status": 200, "body": self.sums })
+                    } else if url.contains("api.github.com") {
+                        if self.api_ok {
+                            json!({ "status": 200, "body": json!({
+                                "tag_name": "v9.9.9",
+                                "assets": [
+                                    { "name": "teldrive-9.9.9-windows-amd64.zip" },
+                                    { "name": "teldrive_checksums.txt" },
+                                ],
+                            }).to_string() })
+                        } else {
+                            json!({ "status": 502, "body": "" })
+                        }
+                    } else {
+                        json!({ "status": 200, "body": "ok" })
+                    }
+                }
                 other => panic!("unexpected capability in test: {other}"),
             }
         }
@@ -348,6 +568,11 @@ mod tests {
 
     /// 走真实的 dispatch，把 need 一个个喂回去，返回收尾那一轮的回包。
     fn drive(f: &mut Fake, action: &str, form: Value) -> Value {
+        drive_at(f, action, form, Value::Null)
+    }
+
+    /// 同上，但带上宿主会给的 `now`（自动检测更新的门槛之一）。
+    fn drive_at(f: &mut Fake, action: &str, form: Value, now: Value) -> Value {
         let mut provided = Map::new();
         let mut state = Value::Null;
         for _ in 0..16 {
@@ -357,6 +582,7 @@ mod tests {
                 "provided": Value::Object(provided),
                 "state": state,
                 "lang": "zh",
+                "now": now,
             });
             let out = crate::dispatch(1, &params);
             if let Some(list) = out.get("need").and_then(|v| v.as_array()).cloned() {
@@ -479,6 +705,110 @@ mod tests {
             "开着开关时 teldrive 随 RCGUI 退出: {:?}",
             on.calls
         );
+    }
+
+    // ---------------- 0.4.3：打开面板时自动检测更新 ----------------
+
+    const T: u64 = 1_700_000_000;
+
+    fn auto_form(on: &str) -> Value {
+        json!({ "follow_app": "true", "auto_check_update": on })
+    }
+
+    fn now_at(unix: u64) -> Value {
+        json!({ "unix": unix, "local": "2023-11-14T22:13:20" })
+    }
+
+    #[test]
+    fn a_refresh_with_now_checks_upstream_and_shows_the_new_version() {
+        let mut f = Fake::new();
+        f.version_out = "teldrive 2.0.14\n- commit: abc\n".to_string();
+        let out = drive_at(&mut f, "state", auto_form("true"), now_at(T));
+        assert!(f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
+        let ops = format!("{:?}", out.get("ops"));
+        // 真实版本与新版都写回 kv，同时记下检查时间。
+        assert!(ops.contains("2.0.14"), "real version not written: {ops}");
+        assert!(ops.contains("9.9.9"), "latest not recorded: {ops}");
+        assert!(ops.contains("checked_unix"), "check time not recorded: {ops}");
+        // 公共 checks 区多一条「teldrive 版本」，有新版时是黄灯。
+        let body = body_of(&out);
+        let checks = body
+            .get("checks")
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let vcheck = checks
+            .into_iter()
+            .find(|c| s(c.get("label")).contains("版本"))
+            .expect("version check missing");
+        assert_eq!(vcheck.get("ok").and_then(|v| v.as_bool()), Some(false));
+        assert!(s(vcheck.get("value")).contains("9.9.9"), "{vcheck}");
+        // 升级按钮这时可以点了（拿到了可信校验值）。
+        assert_eq!(
+            body.get("enabled")
+                .and_then(|v| v.get("update"))
+                .and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(body.get("toast").is_none(), "自动检测不该弹提示");
+    }
+
+    #[test]
+    fn a_refresh_within_a_day_makes_no_request() {
+        let mut f = Fake::new();
+        f.kv["version"] = json!("2.0.14");
+        f.kv["upd"] = json!({
+            "latest": "2.0.14",
+            "trusted": false,
+            "checked_at": "2023-11-14T22:13:20",
+            "checked_unix": T,
+        });
+        let out = drive_at(&mut f, "state", auto_form("true"), now_at(T + 3600));
+        assert!(!f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
+        assert!(!f.calls.iter().any(|c| c == "proc.run"), "{:?}", f.calls);
+        assert!(out["ops"].as_array().map(|a| a.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn a_failed_auto_check_backs_off_for_an_hour() {
+        let mut f = Fake::new();
+        f.kv["upd"] = json!({ "err_unix": T - 60 });
+        let out = drive_at(&mut f, "state", auto_form("true"), now_at(T));
+        assert!(!f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
+        assert!(out["ops"].as_array().map(|a| a.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn a_failed_auto_check_stays_quiet_and_records_the_backoff() {
+        let mut f = Fake::new();
+        f.api_ok = false;
+        f.version_out = "teldrive 2.0.14".to_string();
+        let out = drive_at(&mut f, "state", auto_form("true"), now_at(T));
+        let body = body_of(&out);
+        assert_ne!(
+            body.get("lamp").and_then(|v| v.as_str()),
+            Some("err"),
+            "自动检测失败不能把面板染红"
+        );
+        assert!(body.get("toast").is_none(), "自动检测失败不该弹提示");
+        let ops = format!("{:?}", out.get("ops"));
+        assert!(ops.contains("err_unix"), "failure not recorded: {ops}");
+    }
+
+    #[test]
+    fn the_auto_check_switch_off_makes_no_request() {
+        let mut f = Fake::new();
+        let out = drive_at(&mut f, "state", auto_form("false"), now_at(T));
+        assert!(!f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
+        assert!(out["ops"].as_array().map(|a| a.is_empty()).unwrap_or(false));
+    }
+
+    #[test]
+    fn a_refresh_without_now_stays_read_only() {
+        let mut f = Fake::new();
+        let out = drive(&mut f, "state", auto_form("true"));
+        assert!(!f.calls.iter().any(|c| c == "http.text"), "{:?}", f.calls);
+        assert!(out["ops"].as_array().map(|a| a.is_empty()).unwrap_or(false));
     }
 }
 
@@ -776,7 +1106,9 @@ fn start_impl(id: u64, rq: &Rq, auto: bool) -> Value {
 /// pid 是上次会话记下的，号码可能已经被无关进程复用，所以先用一次 PowerShell
 /// 核对这个 pid 的映像路径：确实是本插件的程序才结束它，否则回 `SKIP` 什么都不做。
 /// 认错一次就会杀掉别人的进程，代价远大于多一次 `proc.run`。
-fn kill_need(key: &str, pid: u64, exe: &str, log: &str) -> Value {
+///
+/// 升级流程（`update.rs`）复用同一条核验：端口有人监听、句柄却没有时，只信这个。
+pub(crate) fn kill_need(key: &str, pid: u64, exe: &str, log: &str) -> Value {
     let script = format!(
         "$p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}' -ErrorAction SilentlyContinue; \
          if ($p -and ($p.ExecutablePath -ieq '{exe}')) {{ \

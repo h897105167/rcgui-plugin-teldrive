@@ -8,7 +8,7 @@ use crate::proto::*;
 use serde_json::{json, Value};
 
 const TELDRIVE_URL: &str =
-    "https://github.com/tgdrive/teldrive/releases/download/2.0.14/teldrive-2.0.14-windows-amd64.zip";
+    "https://github.com/tgdrive/teldrive/releases/download/2.0.19/teldrive-2.0.19-windows-amd64.zip";
 const RCLONE_URL: &str =
     "https://github.com/tgdrive/rclone/releases/download/v1.76.0/rclone-v1.76.0-windows-amd64.zip";
 // 便携数据库用 zonky 给测试用的 PostgreSQL 构建：22 MB 的 jar 里装着一个 txz 包，
@@ -19,8 +19,8 @@ const PG_URL: &str = "https://repo1.maven.org/maven2/io/zonky/test/postgres/embe
 /// `PG_URL` 里那层 txz 的文件名；解 jar 之后就在 `pg` 目录里。
 const PG_TXZ: &str = "postgres-windows-x86_64.txz";
 
-/// 部署的 teldrive 版本。`TELDRIVE_URL` 里那串 2.0.14 必须跟着它一起改。
-pub const TELDRIVE_VER: &str = "2.0.14";
+/// 部署的 teldrive 版本。`TELDRIVE_URL` 里那串 2.0.19 必须跟着它一起改。
+pub const TELDRIVE_VER: &str = "2.0.19";
 
 const MAX_TELDRIVE_ZIP: u64 = 100 * 1024 * 1024;
 const MAX_RCLONE_ZIP: u64 = 120 * 1024 * 1024;

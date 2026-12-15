@@ -11,10 +11,29 @@ pub struct Rq {
     pub form: Value,
     pub provided: Value,
     pub state: Value,
+    /// 宿主每次都带 `now`：`{unix, unix_ms, local, date, time, tz_offset_min}`。
+    /// 自动检测的 24h 节流和面板上的「上次检查」都靠它；旧宿主或单测可能不给，
+    /// 那时按 `0` / 空串处理（[`now_unix`] / [`now_local`]）。
+    pub now: Value,
 }
 
 pub fn s(v: Option<&Value>) -> String {
     v.and_then(|x| x.as_str()).unwrap_or_default().to_string()
+}
+
+/// 宿主给的时间戳（秒）。没给或不是正数都按「没有时间」算，需要它的动作直接跳过，
+/// 这样旧宿主与只读刷新不会被拖去发请求。
+pub fn now_unix(now: &Value) -> u64 {
+    now.get("unix")
+        .and_then(|v| v.as_i64())
+        .filter(|v| *v > 0)
+        .map(|v| v as u64)
+        .unwrap_or(0)
+}
+
+/// 宿主给的本地时间，形如 `2026-01-02T03:04:05`；只用于展示。
+pub fn now_local(now: &Value) -> String {
+    s(now.get("local")).trim().to_string()
 }
 
 /// 能力失败时宿主把该 key 的结果替换成 {"_error": "..."}，而不是抛异常。
