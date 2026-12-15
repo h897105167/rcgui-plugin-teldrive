@@ -123,13 +123,18 @@ function run(action, opt = {}) {
       '"\r\nlogging:\r\n  log-level: info\r\n';
   const calls = [],
     starts = [],
-    live = new Set(opt.owned ? ['teldrive#1'] : []);
+    live = new Set([
+      ...(opt.owned ? ['teldrive#1'] : []),
+      ...(opt.ownedPg ? ['pg#1'] : []),
+    ]);
   let state = null,
     provided = null,
     retries = 0,
     pg = !!opt.pg,
     server = !!opt.open,
-    pgDelay = opt.pgDelay ?? 0;
+    pgDelay = opt.pgDelay ?? 0,
+    // 进程已经退掉、端口还没释放的探测次数（Windows 上 taskkill 之后有滞后）。
+    portLag = opt.portLag ?? 0;
   const answer = ({ cap, key: k, params: p }) => {
     switch (cap) {
       case 'kv.get_all':
@@ -154,8 +159,16 @@ function run(action, opt = {}) {
           size: present && !p.path.endsWith(opt.zero || '__') ? 12345 : 0,
         };
       }
-      case 'net.port_open':
-        return { open: +p.port === +form.pg_port ? pg && pgDelay-- <= 0 : server };
+      case 'net.port_open': {
+        // 便携库端口与服务端口分开算：升级时会单独探库端口，判断要不要临时起库。
+        if (+p.port === +form.pg_port) return { open: pg && pgDelay-- <= 0 };
+        // 进程已经不在、端口还没释放时，头几次探测仍报「开着」。
+        if (!server && portLag > 0) {
+          portLag--;
+          return { open: true };
+        }
+        return { open: server };
+      }
       case 'http.download':
         return { path: p.dest, sha256: sum, bytes: 111 };
       case 'fs.read_text':
@@ -176,7 +189,50 @@ function run(action, opt = {}) {
       case 'fs.copy':
       case 'fs.unzip':
         return { ok: true, files: 1 };
-      case 'proc.run':
+      case 'proc.run': {
+        // 本机真实版本：teldrive.exe version 的输出。
+        if ((p.args || []).includes('version')) {
+          return { code: 0, stdout: opt.version ?? 'teldrive 2.0.14\n- commit: 1a2b3c4\n', stderr: '' };
+        }
+        const script = JSON.stringify(p.args || []);
+        // 兜底脚本按段处理：带 TD= 才停 teldrive，带 PG= 才停便携库。一刀切同时
+        // 关两个会掩盖「只停了一侧」的缺陷。
+        if (script.includes('TD=') || script.includes('PG=')) {
+          const out = [];
+          if (script.includes('TD=')) {
+            if (opt.killSkip) out.push('TD=SKIP');
+            else {
+              server = false;
+              out.push('TD=KILLED 6260');
+            }
+          }
+          if (script.includes('PG=')) {
+            if (opt.killSkip) out.push('PG=SKIP');
+            else {
+              pg = false;
+              out.push('PG=KILLED 5764');
+            }
+          }
+          return { code: 0, stdout: out.join('\n'), stderr: '' };
+        }
+        if (script.includes('taskkill')) {
+          // 单 pid 核验停服（升级流程）：只在那个 pid 的映像路径确实是本插件的
+          // exe 时才回 KILLED。
+          if (opt.killSkip) return { code: 0, stdout: 'SKIP', stderr: '' };
+          server = false;
+          return { code: 0, stdout: 'KILLED', stderr: '' };
+        }
+        // 等便携库端口的有界轮询（升级流程里 pg_port_wait_need 发的那个脚本）：
+        // 只有它带 PG_READY / PG_TIMEOUT。
+        if (script.includes('PG_READY')) {
+          // 宿主超时把 proc.run 杀掉：只有 _error，没有 stdout（真实宿主就是这个形状）。
+          if (opt.pgWaitError) return { _error: 'proc.run timed out after 30000ms' };
+          if (opt.pgWaitFails) {
+            return { code: 1, stdout: 'PG_TIMEOUT', stderr: '' };
+          }
+          pg = true;
+          return { code: 0, stdout: 'PG_READY', stderr: '' };
+        }
         return {
           code: opt.rollback && k === 'health' ? 1 : 0,
           stdout:
@@ -187,37 +243,64 @@ function run(action, opt = {}) {
               : 'hex=' + 'a'.repeat(64) + '\nb64=' + 'b'.repeat(44) + '\n',
           stderr: '',
         };
+      }
       case 'proc.start': {
         starts.push(p);
-        if (p.program.endsWith('postgres.exe')) pg = true;
+        // 便携库与 teldrive 分开记账：升级流程会临时起库，只有这样才能断言
+        // 「库起来了 / 库停掉了 / 没有起第二个库」。句柄前缀也分开，proc.stop
+        // 才能按句柄分辨关的是哪一个。
+        const isPg = p.program.endsWith('postgres.exe');
+        if (isPg) pg = true;
         else if (p.program.endsWith('teldrive.exe')) server = true;
-        const handle = 'teldrive#' + (8 + starts.length);
+        const handle = (isPg ? 'pg#' : 'teldrive#') + (8 + starts.length);
         live.add(handle);
         return { pid: 9000 + starts.length, handle };
       }
       case 'proc.stop': {
+        // 句柄随 RCGUI 重启失效时宿主给 {stopped:false}（或直接报错），进程还在跑。
+        if (opt.stopError) return { _error: 'no such handle' };
+        if (opt.staleHandle) return { stopped: false };
+        // 临时库停不掉：句柄有效，但宿主回 stopped:false，进程仍在跑。
+        if (opt.pgStopStuck && String(p.handle).startsWith('pg')) return { stopped: false };
+        // 按句柄区分停的是谁：teldrive 的句柄只关服务端口，便携库的句柄只关库端口。
+        // 一刀切同时关两个会掩盖单侧漏停的缺陷。
         const stopped = live.delete(p.handle);
-        if (stopped) server = false;
+        if (stopped) {
+          if (String(p.handle).startsWith('pg')) pg = false;
+          else server = false;
+        }
         return { stopped };
       }
       case 'proc.status':
         return { running: live.has(p.handle), known: live.has(p.handle), pid: 9421 };
-      case 'http.text':
-        return p.url.includes('api.github.com')
-          ? {
-              status: 200,
-              body: JSON.stringify({
-                tag_name: 'v9.9.9',
-                assets: [{ name }, { name: 'teldrive_checksums.txt' }],
-              }),
-            }
-          : { status: retries++ < (opt.unready || 0) ? 503 : 200, body: 'ok' };
+      case 'http.text': {
+        // 校验文件走内存（http.text）而不是下载到盘上：check_update 必须零落盘。
+        if (p.url.endsWith('teldrive_checksums.txt')) {
+          return opt.sumsFail ? { _error: 'simulated timeout' } : { status: 200, body: sum + '  ' + name + '\n' };
+        }
+        if (p.url.includes('api.github.com')) {
+          return opt.apiFail
+            ? { status: 503, body: '' }
+            : {
+                status: 200,
+                body: JSON.stringify({
+                  tag_name: 'v9.9.9',
+                  html_url: 'https://github.com/tgdrive/teldrive/releases/tag/v9.9.9',
+                  assets: [{ name }, { name: 'teldrive_checksums.txt' }],
+                }),
+              };
+        }
+        // 启动后的 /health/live：只有它用得上 unready 重试。
+        return { status: retries++ < (opt.unready || 0) ? 503 : 200, body: 'ok' };
+      }
       default:
         throw Error('unexpected ' + cap);
     }
   };
   for (let round = 1; round <= 16; round++) {
-    const msg = invoke({ action, form, provided, state, lang: 'zh' });
+    // 宿主每次调用都带 now：{unix, unix_ms, local, date, time, tz_offset_min}。
+    const now = opt.now === undefined ? undefined : { unix: opt.now, local: '2023-11-14T22:13:20' };
+    const msg = invoke({ action, form, provided, state, lang: 'zh', now });
     if (msg.need?.length) {
       provided = {};
       state = msg.state;
@@ -556,5 +639,484 @@ test('inspect directory without starting service', 'state', { follow: 'true', mo
   assert(r.body.enabled.start);
   assert(!r.body.enabled.stop);
 });
+// ---------------- 0.4.3：检测与更新 teldrive 版本 ----------------
+test('check finds a newer release without touching the disk', 'check_update', {}, (r) => {
+  assert.equal(r.body.values.cur_version, '2.0.14', 'version must come from the exe');
+  assert.equal(r.body.values.latest_version, '9.9.9');
+  assert.equal(r.body.lamp, 'ok');
+  assert(r.body.enabled.update, 'a verified package may be installed');
+  assert.equal(r.kv._state.version, '2.0.14');
+  assert.equal(r.kv._state.upd.trusted, true);
+  assert.equal(r.kv._state.upd.checked_unix, 0, 'no now, no fake timestamp');
+  for (const cap of ['http.download', 'fs.mkdir', 'fs.remove', 'fs.copy', 'fs.write_text'])
+    assert(!r.calls.some((c) => c.cap === cap), 'check must not write: ' + cap);
+});
+test('check says "not deployed" instead of probing a missing exe', 'check_update', { empty: true }, (r) => {
+  assert.equal(r.body.lamp, 'err');
+  assert(!r.calls.some((c) => c.cap === 'proc.run'));
+  assert(!r.calls.some((c) => c.cap === 'http.download'));
+});
+test('check degrades to a warning when the checksum file is unreachable', 'check_update', { sumsFail: true }, (r) => {
+  assert.equal(r.body.lamp, 'warn');
+  assert(!r.body.status.includes('{1}'), 'placeholder left in: ' + r.body.status);
+  assert.equal(r.body.enabled.update, false);
+});
+test(
+  'upgrade stops a leftover instance by verified pid',
+  'update',
+  { follow: 'true', open: true, saved: { proc: { pid: 4242 } } },
+  (r) => {
+    started(r, false);
+    assert.equal(r.starts.length, 1);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the pid must be verified before killing',
+    );
+    assert(r.kv._state.proc.pid > 0, 'new pid kept');
+    assert(r.kv._state.proc.handle, 'new handle kept');
+  },
+);
+test(
+  'upgrade refuses when the recorded pid is not our exe',
+  'update',
+  { follow: 'true', open: true, killSkip: true, saved: { proc: { pid: 4242 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'err');
+    assert.equal(r.starts.length, 0);
+    assert(
+      !r.calls.some((c) => c.cap === 'fs.copy' && c.params.from.endsWith('teldrive.new.exe')),
+      'the exe must not be replaced',
+    );
+  },
+);
+test('refresh with now detects a newer version on every page', 'state', { now: 1700000000 }, (r) => {
+  assert(r.calls.some((c) => c.cap === 'http.text' && c.params.url.includes('api.github.com')));
+  assert(
+    r.calls.some((c) => c.cap === 'http.text' && c.params.url.endsWith('teldrive_checksums.txt')),
+    'the checksum must be verified before trusting the release',
+  );
+  assert.equal(r.kv._state.version, '2.0.14');
+  assert.equal(r.kv._state.upd.latest, '9.9.9');
+  assert.equal(r.kv._state.upd.trusted, true);
+  assert.equal(r.kv._state.upd.checked_unix, 1700000000);
+  const check = r.body.checks.find((c) => c.label.includes('版本'));
+  assert(check, 'version check missing');
+  assert.equal(check.ok, false);
+  assert(check.value.includes('9.9.9'));
+  assert(!r.body.toast, 'the automatic check must stay silent');
+});
+test(
+  'refresh within a day does not ask upstream again',
+  'state',
+  {
+    now: 1700003600,
+    saved: {
+      version: '2.0.14',
+      upd: { latest: '2.0.14', trusted: false, checked_at: '2023-11-14T22:13:20', checked_unix: 1700000000 },
+    },
+  },
+  (r) => {
+    assert(!r.calls.some((c) => c.cap === 'http.text'), 'no request within 24h');
+    assert(!r.calls.some((c) => c.cap === 'proc.run'));
+  },
+);
+test('a failed automatic check backs off for an hour', 'state', { now: 1700000000, apiFail: true }, (r) => {
+  assert.notEqual(r.body.lamp, 'err');
+  assert(!r.body.toast);
+  assert.equal(r.kv._state.upd.err_unix, 1700000000);
+});
+test(
+  'a failed automatic check is not retried within the hour',
+  'state',
+  { now: 1700000060, saved: { upd: { err_unix: 1700000000 } } },
+  (r) => {
+    assert(!r.calls.some((c) => c.cap === 'http.text'));
+  },
+);
+test(
+  'pid-verified stop with a full rollback stays inside the round budget',
+  'update',
+  { follow: 'true', open: true, rollback: true, saved: { proc: { pid: 4242 } } },
+  (r) => {
+    // 宿主的 request 预算就是 16 轮：最坏路径（pid 核验停服 + 完整回滚）也不能超。
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert.equal(r.starts.length, 2, 'upgrade start + rollback start');
+    assert.equal(r.body.lamp, 'err');
+    assert(r.kv._state.proc.handle, 'rolled-back handle kept');
+    assert(r.kv._state.proc.pid > 0, 'rolled-back pid kept');
+  },
+);
+// ---------------- 0.4.3：「停止」必须真的停掉服务，停不掉就如实说 ----------------
+// 现场：kv 里 proc/pgproc 是 null，端口 8080 却被本插件自己起的 teldrive 占着。
+// 旧逻辑在这里直接报「找不到该进程的句柄」，进程纹丝不动。
+test(
+  'stop with a null handle falls back to the verified path stop',
+  'stop',
+  { open: true, saved: { proc: null, pgproc: null } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok');
+    assert.equal(r.body.enabled.stop, false);
+    assert.equal(r.kv._state.proc, null, 'the dead handle must be cleared');
+    assert.equal(r.kv._state.pgproc, null);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the fallback must verify the exe path before killing',
+    );
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.stop'),
+      'no empty handle may be handed to the host',
+    );
+    assert(r.round <= 6, 'stop must stay inside 6 rounds, took ' + r.round);
+  },
+);
+test(
+  'stop with a live handle never runs the fallback',
+  'stop',
+  { open: true, owned: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok');
+    assert.equal(r.body.enabled.stop, false);
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'a working handle must not spawn PowerShell',
+    );
+    assert.equal(r.kv._state.proc, null);
+  },
+);
+test(
+  'stop falls back when the handle is stale after a host restart',
+  'stop',
+  { open: true, staleHandle: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'a stale handle must fall back to the path check',
+    );
+    assert.equal(r.kv._state.proc, null);
+  },
+);
+test(
+  'stop falls back when the handle lookup errors',
+  'stop',
+  { open: true, stopError: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'an erroring handle must fall back too',
+    );
+  },
+);
+test(
+  'stop never claims success while an external process holds the port',
+  'stop',
+  { open: true, killSkip: true, saved: { proc: null, pgproc: null } },
+  (r) => {
+    assert.equal(r.body.lamp, 'err', 'must not pretend the service stopped');
+    assert.equal(r.body.toast.level, 'err');
+    assert.equal(r.body.enabled.stop, true, 'the button must stay usable');
+    assert(
+      r.calls.filter((c) => c.cap === 'net.port_open' && c.params.port === 8080).length >= 2,
+      'the port must be re-probed once before giving up',
+    );
+  },
+);
+test('stop on an already stopped service is idempotent', 'stop', { saved: { proc: null } }, (r) => {
+  assert.equal(r.body.lamp, 'ok');
+  assert.equal(r.body.enabled.stop, false);
+  assert.equal(r.kv._state.proc, null);
+});
+test('stop without a deployment root asks for a path', 'stop', { empty: true, fresh: true }, (r) => {
+  assert.equal(r.body.lamp, 'err');
+  assert(
+    !r.calls.some((c) => c.cap === 'proc.run' || c.cap === 'proc.stop'),
+    'nothing may be touched without a root',
+  );
+});
+test(
+  'stop still stops a portable database that has no handle',
+  'stop',
+  { mode: 'portable', open: true, owned: true, pg: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 }, pgproc: null } },
+  (r) => {
+    // 场景 A：便携库没有句柄。只停 teldrive 就报「已停止」会把 postgres.exe 漏掉。
+    const scripts = r.calls
+      .filter((c) => c.cap === 'proc.run')
+      .map((c) => JSON.stringify(c.params));
+    const pgScript = scripts.find((s) => s.includes('PG='));
+    assert(pgScript, 'the portable database must be stopped by the fallback');
+    assert(!pgScript.includes('TD='), 'teldrive was already stopped by its handle');
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert.equal(r.kv._state.pgproc, null, 'the dead pgproc entry must be cleared');
+    // 顺序：先交给宿主停 teldrive，再发兜底脚本停库。
+    const iStop = r.calls.findIndex((c) => c.cap === 'proc.stop');
+    const iRun = r.calls.findIndex((c) => c.cap === 'proc.run');
+    assert(iStop >= 0 && iRun > iStop, 'teldrive must be stopped first: ' + r.log.join(' '));
+    assert(r.round <= 6, 'stop must stay inside 6 rounds, took ' + r.round);
+  },
+);
+test(
+  'stop with only a database handle still stops teldrive',
+  'stop',
+  { mode: 'portable', open: true, ownedPg: true, pg: true, saved: { proc: null, pgproc: { handle: 'pg#1', pid: 5764 } } },
+  (r) => {
+    // 场景 B：proc 是 null、pgproc 非空。旧逻辑先单独停库、再看 8080 仍开，
+    // 于是原样复现「找不到该进程的句柄」。
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    const scripts = r.calls
+      .filter((c) => c.cap === 'proc.run')
+      .map((c) => JSON.stringify(c.params));
+    const both = scripts.find((s) => s.includes('TD=') && s.includes('PG='));
+    assert(both, 'one script must stop teldrive first and the database second');
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.stop'),
+      'no lone database stop may run while teldrive has no handle',
+    );
+    assert.equal(r.kv._state.proc, null);
+    assert.equal(r.kv._state.pgproc, null);
+  },
+);
+test(
+  'stop keeps the portable database out of it with an external database',
+  'stop',
+  { mode: 'existing', open: true, staleHandle: true, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    const scripts = r.calls
+      .filter((c) => c.cap === 'proc.run')
+      .map((c) => JSON.stringify(c.params));
+    assert(
+      scripts.some((s) => s.includes('TD=')),
+      'teldrive must still be stopped',
+    );
+    assert(
+      !scripts.some((s) => s.includes('PG=')),
+      'an external database is not ours to stop',
+    );
+  },
+);
+test(
+  'the worst case stop path takes six rounds and still succeeds',
+  'stop',
+  { open: true, staleHandle: true, portLag: 1, saved: { proc: { handle: 'teldrive#1', pid: 6260 } } },
+  (r) => {
+    // 旧句柄失效 + 回退兜底脚本 + 端口滞后触发 1 次重试 = 6 轮。
+    assert.equal(r.round, 6, 'the worst path is 6 rounds, took ' + r.round);
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert.equal(r.kv._state.proc, null);
+  },
+);
+test(
+  'proxy change restarts through the verified path stop when the handle is gone',
+  'proxy_apply',
+  { follow: 'true', open: true, saved: { proc: null }, form: { proxy: 'socks5://127.0.0.1:1080' } },
+  (r) => {
+    started(r, false);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the fallback must stop the old instance before restarting',
+    );
+  },
+);
+test(
+  'proxy change restarts after a stale handle',
+  'proxy_apply',
+  {
+    follow: 'true',
+    open: true,
+    owned: true,
+    staleHandle: true,
+    form: { proxy: 'socks5://127.0.0.1:1080' },
+  },
+  (r) => {
+    started(r, false);
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'a stale handle must fall back to the path check',
+    );
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+  },
+);
+test(
+  'proxy change refuses to restart while an external process holds the port',
+  'proxy_apply',
+  { follow: 'true', open: true, killSkip: true, saved: { proc: null }, form: { proxy: 'socks5://127.0.0.1:1080' } },
+  (r) => {
+    assert.equal(r.body.lamp, 'err', 'must not pretend the new proxy took effect');
+    assert.equal(r.starts.length, 0);
+  },
+);
+// ---------------- 0.4.3：停止态 + 便携库升级必须先临时起库 ----------------
+// 现场：点「停止」会把便携 PostgreSQL 一起停掉；这时点「升级 teldrive」，旧逻辑
+// 直接起新版 exe 做健康检查，新版连不上 5432 立刻退出并回滚，同时没有任何提示。
+function pgStarts(r) {
+  return r.starts.filter((p) => p.program.endsWith('postgres.exe'));
+}
+function tdStarts(r) {
+  return r.starts.filter((p) => p.program.endsWith('teldrive.exe'));
+}
+test(
+  'upgrade stopped portable starts and stops temp pg',
+  'update',
+  { mode: 'portable', follow: 'true', saved: { proc: null, pgproc: null, version: '2.0.14' } },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    // 临时库起过一次，且是 keep_on_exit=false（只给健康检查用）。
+    assert.equal(pgStarts(r).length, 1, 'the temp database must start once');
+    assert.equal(pgStarts(r)[0].keep_on_exit, false);
+    // 库端口等到通了才起新版 teldrive。
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('PG_READY')),
+      'the database port must be awaited',
+    );
+    // 收尾：teldrive 与临时库都被停掉，版本更新到 9.9.9。
+    assert.equal(r.kv._state.proc, null, 'the service must stay stopped');
+    assert.equal(r.kv._state.pgproc, null, 'the temp database must be stopped');
+    assert.equal(r.kv._state.version, '9.9.9');
+    // 升级成功要清掉 bin 里那两个大文件，别永久留 ~180 MB。
+    const removed = r.calls.filter((c) => c.cap === 'fs.remove').map((c) => c.params.path);
+    assert(
+      removed.some((p) => p.endsWith('teldrive.new.exe')),
+      'the staged exe must be removed: ' + removed,
+    );
+    assert(
+      removed.some((p) => p.endsWith('teldrive.exe.bak')),
+      'the backup must be removed: ' + removed,
+    );
+  },
+);
+test(
+  'upgrade stopped portable rollback cleans temp pg and shows toast',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    rollback: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14', upd: { latest: '9.9.9', trusted: true } },
+  },
+  (r) => {
+    assert.equal(r.body.lamp, 'err', 'a failed health check must not report success');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    // 回滚必须真的告诉用户：红色 toast + 说明。
+    assert.equal(r.body.toast?.level, 'err', 'the rollback must raise a toast');
+    assert(r.body.toast.message.length > 0);
+    // 临时库不许泄漏。
+    assert.equal(pgStarts(r).length, 1, 'the temp database must have started once');
+    assert.equal(r.kv._state.pgproc, null, 'the temp database must be stopped on rollback');
+    // 版本号回填升级前那个，latest 才是新版。
+    assert.equal(r.body.values.cur_version, '2.0.14', 'a rollback must not claim the new version');
+    assert.equal(r.body.values.deployed_version, '2.0.14');
+    assert.equal(r.body.values.latest_version, '9.9.9');
+    assert.equal(r.kv._state.version, '2.0.14');
+    // 检查结果要留着，升级按钮不能被置灰。
+    assert.equal(r.kv._state.upd?.trusted, true, 'the check result must be kept');
+    assert.equal(r.body.enabled.update, true, 'the upgrade must stay retryable');
+  },
+);
+test(
+  'upgrade stopped portable rolls back when the temp pg never opens its port',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    pgWaitFails: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    assert.equal(r.body.lamp, 'err');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert.equal(r.body.toast?.level, 'err');
+    // 库端口一直不通：新版 teldrive 一次都不该起。
+    assert.equal(tdStarts(r).length, 0, 'no point starting teldrive against a closed database');
+    assert.equal(r.kv._state.pgproc, null, 'the started database must be stopped');
+    assert.equal(r.kv._state.version, '2.0.14');
+  },
+);
+test(
+  'upgrade reports the host error when the pg wait is killed by the timeout',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    pgWaitError: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    assert.equal(r.body.lamp, 'err');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert.equal(r.body.toast?.level, 'err');
+    // 宿主超时杀掉 proc.run 时只有 `_error`：原因必须带上它，不能是空串。
+    assert(r.body.toast.message.includes('timed out'), 'the host error must be the reason: ' + r.body.status);
+    assert(!r.body.status.includes('{0}'), 'no placeholder may be left: ' + r.body.status);
+    assert.equal(tdStarts(r).length, 0, 'no point starting teldrive without a database');
+    assert.equal(r.kv._state.pgproc, null, 'the started database must be stopped');
+    assert.equal(r.kv._state.version, '2.0.14');
+  },
+);
+test(
+  'upgrade running portable reuses the open database',
+  'update',
+  { mode: 'portable', follow: 'true', open: true, owned: true, pg: true },
+  (r) => {
+    assert.equal(r.body.lamp, 'ok', r.body.status);
+    assert.equal(pgStarts(r).length, 0, 'an open database must be reused');
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+  },
+);
+test(
+  'upgrade keeps the temp pg handle when it cannot be stopped',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    pgStopStuck: true,
+    saved: { proc: null, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    // 停不掉的临时库不能被悄悄忘掉：句柄留在 pgproc，用户点「停止」还收得掉。
+    assert(r.kv._state.pgproc?.handle, 'the live database handle must be kept');
+    assert.notEqual(r.body.lamp, 'ok', 'must not claim a clean upgrade');
+  },
+);
+test(
+  'upgrade rollback keeps the temp database running for the old version',
+  'update',
+  {
+    mode: 'portable',
+    follow: 'true',
+    open: true,
+    rollback: true,
+    saved: { proc: { pid: 4242 }, pgproc: null, version: '2.0.14' },
+  },
+  (r) => {
+    // 最坏路径：pid 核验停服 + 临时起库 + 回滚。
+    assert(r.round <= 16, 'took ' + r.round + ' rounds');
+    assert(
+      r.calls.some((c) => c.cap === 'proc.run' && JSON.stringify(c.params).includes('taskkill')),
+      'the pid must be verified before killing',
+    );
+    assert.equal(r.body.toast?.level, 'err');
+    assert.equal(r.body.values.cur_version, '2.0.14');
+    // 升级前服务在跑、只是库端口探测没通：临时补起的库是回滚后拉起旧版 teldrive 的
+    // 唯一依靠，回滚期间绝不能停掉它。
+    assert.equal(pgStarts(r).length, 1, 'the temp database must have started once');
+    assert(
+      !r.calls.some((c) => c.cap === 'proc.stop' && String(c.params.handle).startsWith('pg')),
+      'the database must stay up for the rolled-back old version',
+    );
+    // 旧版被重新拉起（新版一次 + 回滚重启旧版一次），句柄与 pid 写回 proc。
+    assert.equal(tdStarts(r).length, 2, 'the old version must be restarted after rollback');
+    assert(r.kv._state.proc?.handle, 'the restarted old process must keep its handle');
+    assert(r.kv._state.proc.pid > 0, 'the restarted old process must keep its pid');
+    // 临时库的句柄与 pid 写回 pgproc，之后点「停止」还收得掉它。
+    assert(
+      String(r.kv._state.pgproc?.handle || '').startsWith('pg#'),
+      'the live database handle must be kept',
+    );
+    assert(r.kv._state.pgproc.pid > 0, 'the live database pid must be kept');
+  },
+);
 console.log({ passed, failures });
 process.exitCode = failures ? 1 : 0;

@@ -76,6 +76,8 @@ pub(crate) fn dispatch(id: u64, p: &Value) -> Value {
         form: p.get("form").cloned().unwrap_or_else(|| json!({})),
         provided: p.get("provided").cloned().unwrap_or(Value::Null),
         state: p.get("state").cloned().unwrap_or(Value::Null),
+        // 宿主每次调用都带 `now`；自动检测更新与「上次检查」都读它。
+        now: p.get("now").cloned().unwrap_or(Value::Null),
     };
     match action.as_str() {
         // 面板打开 / 动作完成后的刷新：只读 kv，不产生副作用。

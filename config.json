@@ -1,7 +1,7 @@
 {
   "id": "teldrive",
   "name": { "zh": "Teldrive", "en": "Teldrive" },
-  "version": "0.4.2",
+  "version": "0.4.3",
   "entry": "main.wasm",
   "description": {
     "zh": "部署 teldrive、登录 Telegram、建频道与机器人、建远程并挂载，可原地升级 teldrive",
@@ -368,6 +368,14 @@
         "label": { "zh": "最新版本", "en": "Latest version" },
         "field": "text",
         "enabled": false,
+        "page": "maintenance"
+      },
+      {
+        "kind": "field",
+        "key": "auto_check_update",
+        "label": { "zh": "打开时自动检测新版本", "en": "Check for updates automatically" },
+        "field": "bool",
+        "default": "true",
         "page": "maintenance"
       },
       { "kind": "hint", "key": "hint_upd", "label": { "zh": "升级说明", "en": "About upgrades" }, "text": { "zh": "只从官方 GitHub release 下载与校验，只替换本插件安装的 teldrive.exe；数据库、config.yaml、session 与机器人 token 都不动。上游没有提供可信校验值时不自动安装。同一个目录里由你自己启动的 teldrive 不会被结束", "en": "Downloads and verifies from the official GitHub release only, and replaces just the teldrive.exe this plugin installed. The database, config.yaml, session and bot tokens stay untouched. Nothing is installed when upstream ships no trusted checksum. A teldrive you started yourself in the same folder is never killed" }, "page": "maintenance" },
