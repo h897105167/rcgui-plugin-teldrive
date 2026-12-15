@@ -33,6 +33,8 @@ pub(crate) const AUTO_CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub(crate) const AUTO_CHECK_BACKOFF_SECS: u64 = 60 * 60;
 /// 探测本机 `teldrive.exe version` 的超时。实测输出稳定在 50ms 内，8 秒是余量。
 pub(crate) const VERSION_TIMEOUT_MS: u64 = 8000;
+/// 自动检测里的预算：面板刷新不该被一个卡住的 exe 拖满 8 秒，探不到就退回 kv。
+pub(crate) const AUTO_VERSION_TIMEOUT_MS: u64 = 4000;
 
 pub(crate) struct Rel {
     pub ver: String,
@@ -302,13 +304,18 @@ fn is_version(v: &str) -> bool {
 /// 只看 `kv._state.version` 是不够的：用户可能换了 exe、复用了别的部署，或者上次
 /// 升级中断，kv 里的号就会和盘上的 real thing 对不上。
 pub(crate) fn probe_version_need(p: &Paths) -> Value {
+    probe_version_timeout(p, VERSION_TIMEOUT_MS)
+}
+
+/// 同上，但带一个超时：自动检测用更短的预算，别让面板刷新陪它干等。
+pub(crate) fn probe_version_timeout(p: &Paths, timeout_ms: u64) -> Value {
     need_item(
         "proc.run",
         "ver",
         json!({
             "program": p.teldrive_exe(),
             "args": ["version"],
-            "timeout_ms": VERSION_TIMEOUT_MS,
+            "timeout_ms": timeout_ms,
         }),
     )
 }

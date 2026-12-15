@@ -268,7 +268,10 @@ pub fn on_state(id: u64, rq: &Rq) -> Value {
             if auto {
                 st["auto"] = json!({ "now": now });
                 list.push(need_item("env.info", "env", json!({})));
-                list.push(crate::update::probe_version_need(&p));
+                list.push(crate::update::probe_version_timeout(
+                    &p,
+                    crate::update::AUTO_VERSION_TIMEOUT_MS,
+                ));
                 list.push(need_item(
                     "http.text",
                     "api",
